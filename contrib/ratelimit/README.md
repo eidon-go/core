@@ -194,7 +194,9 @@ cluster, Sentinel), **Redis ≥ 5**. No I/O in the constructor; the script is lo
   the state (about 70 bytes a key). go-redis resends a command when the connection breaks before
   the reply (`MaxRetries`); the resent script finds its id and answers "allowed" again instead of
   being counted twice and denied — unless more than 3 other calls of the same subject and rule
-  were counted between the first run and the retry, which comes within `Timeout`.
+  were counted between the first run and the retry (the retry is then denied), or the key expired
+  in between (only limits whose burst refills within the retry; the retry is then counted again).
+  The retry comes within `Timeout`, so both are rare.
 
 | `Config` field | Default | |
 |---|---|---|

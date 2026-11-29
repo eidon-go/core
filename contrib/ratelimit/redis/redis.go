@@ -44,8 +44,9 @@ const (
 // A script go-redis resends after a broken connection is recognised and
 // answered "allowed" once more instead of being counted twice and denied by
 // its own first run — unless more than 3 other calls of the same subject and
-// rule were counted between the first run and the retry (a retry comes within
-// Config.Timeout). The braces are a cluster hash
+// rule were counted between the first run and the retry (it is then denied),
+// or the key expired in between (it is then counted again). A retry comes
+// within Config.Timeout, so both are rare. The braces are a cluster hash
 // tag: every rule of one subject lives in one slot, so several of them can
 // later be checked in one script. The key holds one timestamp and expires
 // once the subject is back to its full burst. The script computes RetryAfter
