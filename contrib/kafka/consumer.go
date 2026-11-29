@@ -251,7 +251,7 @@ func (c *Consumer) onLost(ctx context.Context, client *kgo.Client, lost map[stri
 // stopPartitions stops the workers of partitions, if a loop runs.
 func (c *Consumer) stopPartitions(ctx context.Context, client *kgo.Client, partitions map[string][]int32) {
 	if r := c.currentRun(); r != nil {
-		r.revoke(ctx, partitions, revokeBudget(client))
+		r.revoke(ctx, partitions, rebalanceTimeout(client))
 	}
 }
 
@@ -436,21 +436,27 @@ func fatalFetchError(fetches kgo.Fetches) error {
 // defaultRebalanceTimeout is franz-go's kgo.RebalanceTimeout.
 const defaultRebalanceTimeout = time.Minute
 
-// revokeBudget is the time a revoke waits for the messages in flight of the
-// revoked partitions before it cancels their handlers' context: three
-// quarters of the group's rebalance timeout, since a member that does not
-// rejoin within the timeout is kicked out of the group.
-func revokeBudget(client *kgo.Client) time.Duration {
+// rebalanceTimeout is the group's rebalance timeout: a member that does not
+// rejoin within it is kicked out of the group, so it bounds how long a
+// revoke may wait for the messages in flight.
+func rebalanceTimeout(client *kgo.Client) time.Duration {
 	timeout, _ := client.OptValue(kgo.RebalanceTimeout).(time.Duration)
 	if timeout <= 0 {
 		timeout = defaultRebalanceTimeout
 	}
 
-	return timeout * 3 / 4 //nolint:mnd // three quarters
+	return timeout
 }
 
-// observe runs one attempt in the record's process span.
+// observe runs one attempt in the record's process span, holding a
+// Concurrency slot for it; a work cancelled while it waits for the slot ends
+// the attempt (the processor then abandons the message).
 func (c *Consumer) observe(work context.Context, rec record, call func(context.Context) error) error {
+	if !rec.lease.acquire(work) {
+		return fmt.Errorf("kafka: waiting for a concurrency slot: %w", work.Err())
+	}
+	defer rec.lease.release()
+
 	// kotel's ctx is the record's, with the trace context and the baggage
 	// read from its headers; the handler runs in work (cancelled at the
 	// Shutdown deadline) with the span and the baggage carried over.

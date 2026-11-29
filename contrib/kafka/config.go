@@ -91,8 +91,10 @@ type ConsumerConfig struct {
 	// MaxPollRecords bounds the records taken per poll. A poll's records
 	// are handed to the workers of their partitions; a partition whose
 	// worker has MaxPollRecords records waiting is not fetched until fewer
-	// than half of them wait, so this also bounds the records held per
-	// partition. A resumed partition is fetched with the next fetch request
+	// than half of them wait. That is a pause threshold, not an exact
+	// limit: a partition holds at most about twice MaxPollRecords records
+	// (the waiting ones, the last poll's and the slice being handled), plus
+	// what franz-go buffers. A resumed partition is fetched with the next fetch request
 	// to its broker, after the one in flight, which waits up to
 	// kgo.FetchMaxWait (5s) when the broker has no new data: lower it via
 	// WithKgoOpts if partitions are paused often. Default:
@@ -101,10 +103,13 @@ type ConsumerConfig struct {
 
 	// Concurrency is how many partitions are handled at once. Every
 	// assigned partition has its own worker, which handles its records in
-	// order and independent of the other partitions, so a slow partition
-	// holds up neither the polls nor the others; Concurrency bounds how
-	// many workers run the handler at the same time (a message's retries
-	// included). Default (0): 1, one message at a time.
+	// order and independent of the other partitions' polls, so a slow
+	// partition holds up neither the fetching nor the progress of the
+	// others beyond Concurrency: it bounds how many workers run the handler
+	// at the same time. A slot is held per attempt; the waits between a
+	// message's attempts (redelivery, transient errors) hold none. Default
+	// (0): 1, one handler call at a time — a slow handler then delays the
+	// others' calls, not their fetching.
 	Concurrency int `json:"concurrency" yaml:"concurrency"`
 }
 

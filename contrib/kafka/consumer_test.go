@@ -779,13 +779,26 @@ func TestConsumer_SlowPartitionDoesNotHoldUpTheOthers(t *testing.T) {
 	cfg.Concurrency = 2
 	cfg.MaxPollRecords = 1
 
+	// "slow" returns only once f5 was handled, so seeing it proves that the
+	// fast partition went on meanwhile.
 	_, stop := startConsumer(t, cfg, rec, shortFetchWait())
 	rec.waitSeen(t, "slow", "f1", "f2", "f3", "f4", "f5")
 	require.NoError(t, stop())
 
-	values := rec.values()
-	assert.Equal(t, "slow", values[len(values)-1], "the fast partition went on meanwhile")
-	assert.Equal(t, []string{"f1", "f2", "f3", "f4", "f5"}, values[:5], "in partition order")
+	assert.Equal(t, []string{"f1", "f2", "f3", "f4", "f5"}, withPrefix(rec.values(), "f"), "in partition order")
+}
+
+// withPrefix returns the values with the given prefix, in order.
+func withPrefix(values []string, prefix string) []string {
+	var out []string
+
+	for _, v := range values {
+		if strings.HasPrefix(v, prefix) {
+			out = append(out, v)
+		}
+	}
+
+	return out
 }
 
 // Concurrency bounds the partitions handled at once, while each keeps its
@@ -827,16 +840,45 @@ func TestConsumer_ConcurrencyBoundsThePartitions(t *testing.T) {
 	assert.Equal(t, int32(1), most.Load(), "one partition at a time")
 
 	for p := range 3 {
-		var got []string
+		assert.Equal(t, []string{fmt.Sprintf("p%d-1", p), fmt.Sprintf("p%d-2", p), fmt.Sprintf("p%d-3", p)},
+			withPrefix(rec.values(), fmt.Sprintf("p%d-", p)))
+	}
+}
 
-		for _, v := range rec.values() {
-			if strings.HasPrefix(v, fmt.Sprintf("p%d-", p)) {
-				got = append(got, v)
+// With Concurrency 1, a message waiting between its attempts (here for a
+// transient error) holds no slot: the other partition is handled meanwhile.
+func TestConsumer_WaitsBetweenAttemptsHoldNoSlot(t *testing.T) {
+	t.Parallel()
+
+	brokers := newPartitionedCluster(t, 2)
+	produceTo(t, brokers, 0, "down")
+	produceTo(t, brokers, 1, "other")
+
+	otherDone := make(chan struct{})
+	rec := newRecorder()
+	rec.handle = func(_ context.Context, msg *kafka.Message, _ int) error {
+		switch string(msg.Value) {
+		case "down":
+			select {
+			case <-otherDone:
+				return nil
+			default:
+				return consume.Transient(errors.New("db down"))
 			}
+		case "other":
+			close(otherDone)
 		}
 
-		assert.Equal(t, []string{fmt.Sprintf("p%d-1", p), fmt.Sprintf("p%d-2", p), fmt.Sprintf("p%d-3", p)}, got)
+		return nil
 	}
+
+	cfg := consumerConfig(brokers)
+	cfg.Concurrency = 1
+
+	_, stop := startConsumer(t, cfg, rec,
+		kafka.WithTransientPolicy(retry.Policy{MaxAttempts: retry.Forever, InitialDelay: 10 * time.Millisecond}))
+	rec.waitSeen(t, "down", "other")
+	require.NoError(t, stop())
 }
 
 // Polls that outrun the handler pause the partition's fetching until its
@@ -856,10 +898,15 @@ func TestConsumer_BackpressureKeepsOrder(t *testing.T) {
 	first := make(chan struct{})
 	release := make(chan struct{})
 	rec := newRecorder()
-	rec.handle = func(_ context.Context, msg *kafka.Message, _ int) error {
+	rec.handle = func(ctx context.Context, msg *kafka.Message, _ int) error {
 		if string(msg.Value) == "0" {
 			close(first)
-			<-release // the polls go on and fill the queue meanwhile
+
+			select {
+			case <-release: // the polls go on and fill the queue meanwhile
+			case <-ctx.Done():
+				return ctx.Err()
+			}
 		}
 
 		return nil
@@ -886,7 +933,7 @@ func TestConsumer_BackpressureKeepsOrder(t *testing.T) {
 }
 
 // When a member loses its partition, it waits for the message in flight
-// only within a budget (three quarters of the rebalance timeout): then the
+// only within a budget (half the rebalance timeout): then the
 // handler's context is cancelled, the message stays uncommitted and is
 // handled again by the partition's next owner. A second member joining with
 // an eager balancer revokes the partition; with a heartbeat slower than the
@@ -948,6 +995,49 @@ func TestConsumer_PartitionLeavesCancelTheHandlerPastTheBudget(t *testing.T) {
 			assert.Positive(t, logs.count("kafka revoke ran out of its budget, cancelling the handlers"))
 		})
 	}
+}
+
+// A handler that ignores its context does not hold a revoke past three
+// quarters of the rebalance timeout: the revoke leaves it behind, and the
+// partition's next owner handles the message meanwhile.
+func TestConsumer_RevokeLeavesBehindAHandlerThatIgnoresItsContext(t *testing.T) {
+	t.Parallel()
+
+	brokers := newCluster(t, testTopic)
+	produce(t, brokers, testTopic, "a")
+
+	testCtx := t.Context()
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	rec := newRecorder()
+	rec.handle = func(_ context.Context, _ *kafka.Message, call int) error {
+		if call == 1 {
+			close(entered)
+
+			select { // not the handler's ctx
+			case <-release:
+			case <-testCtx.Done():
+			}
+		}
+
+		return nil
+	}
+
+	opts := []kafka.Option{kafka.WithKgoOpts(kgo.Balancers(kgo.RangeBalancer()),
+		kgo.RebalanceTimeout(4*time.Second), kgo.HeartbeatInterval(100*time.Millisecond))}
+	logs := &logRecorder{}
+
+	_, stopFirst := startConsumer(t, consumerConfig(brokers), rec, append(opts, kafka.WithLogger(slog.New(logs)))...)
+	receive(t, entered)
+
+	_, stopSecond := startConsumer(t, consumerConfig(brokers), rec, opts...)
+
+	rec.waitSeen(t, "a") // the second call: the first one still blocks
+	close(release)
+	require.NoError(t, stopSecond())
+	require.NoError(t, stopFirst())
+
+	assert.Positive(t, logs.count("kafka revoke left behind handlers that ignore their context"))
 }
 
 // logRecorder is a slog.Handler that keeps the messages logged.

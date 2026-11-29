@@ -13,10 +13,10 @@ import (
 )
 
 // Backpressure: a partition whose worker has MaxPollRecords records waiting
-// is paused, and resumed once fewer than half of them wait, so that the
-// worker still has records to handle while the next fetch is under way
-// (franz-go adds a resumed partition only to the next fetch request, which
-// may follow an in-flight one that waits up to kgo.FetchMaxWait).
+// is paused, and resumed once fewer than half of them (rounded up) wait, so
+// that the worker still has records to handle while the next fetch is under
+// way (franz-go adds a resumed partition only to the next fetch request,
+// which may follow an in-flight one that waits up to kgo.FetchMaxWait).
 const resumeDivisor = 2
 
 type topicPartition struct {
@@ -162,14 +162,15 @@ func (r *run) startPartition(key topicPartition) *partition {
 	stop, stopFn := context.WithCancel(r.stop)
 	work, cancelWork := context.WithCancel(r.work)
 
-	p := &partition{ //nolint:exhaustruct_v5 // mu, queue, queued and throttled start empty
+	p := &partition{ //nolint:exhaustruct_v5 // mu, queue, queued, throttled and fenced start empty
 		tp:         key,
 		stop:       stop,
 		stopFn:     stopFn,
 		work:       work,
 		cancelWork: cancelWork,
+		lease:      lease{slots: r.slots, mu: sync.Mutex{}, held: false, forfeited: false},
 		pauseAt:    r.c.maxPoll,
-		resumeAt:   max(r.c.maxPoll/resumeDivisor, 1),
+		resumeAt:   (r.c.maxPoll + resumeDivisor - 1) / resumeDivisor,
 		wake:       make(chan struct{}, 1),
 		done:       make(chan struct{}),
 	}
@@ -210,17 +211,16 @@ func (r *run) handlePartition(p *partition) {
 // record stays unmarked and comes again) or an error that stops the
 // consumer.
 func (r *run) handleRecord(p *partition, rec *kgo.Record) bool {
-	if p.stop.Err() != nil {
+	// The slot and the stop may be ready together: the stop wins, so that a
+	// stopped worker starts no message.
+	if p.stop.Err() != nil || !p.lease.acquire(p.stop) || p.stop.Err() != nil {
+		p.lease.release()
+
 		return false
 	}
 
-	select {
-	case r.slots <- struct{}{}:
-	case <-p.stop.Done():
-		return false
-	}
-
-	res := r.c.proc.Process(p.stop, p.work, record{r: rec, msg: messageFromRecord(rec)}, consume.Delivery{
+	msg := record{r: rec, msg: messageFromRecord(rec), lease: &p.lease}
+	res := r.c.proc.Process(p.stop, p.work, msg, consume.Delivery{
 		Attrs: []slog.Attr{
 			slog.String("topic", rec.Topic), slog.Int("partition", int(rec.Partition)),
 			slog.Int64("offset", rec.Offset),
@@ -229,18 +229,18 @@ func (r *run) handleRecord(p *partition, rec *kgo.Record) bool {
 		Deadline: time.Time{},
 	})
 
-	<-r.slots
+	p.lease.release()
 
 	switch res.Outcome {
 	case consume.Handled, consume.Rejected:
-		r.client.MarkCommitRecords(rec)
-
-		return true
+		return p.mark(r.client, rec)
 	case consume.Paused:
 		r.pause(p, rec, res.Err)
 	case consume.Abandoned, consume.Yielded: // the stop (no Deadline: no yield): unmarked, it comes again
 	case consume.Stopped, consume.Requeued: // kafka has no requeue
-		r.fail(fmt.Errorf("%w: %s[%d] offset %d: %w", ErrStopped, rec.Topic, rec.Partition, rec.Offset, res.Err))
+		if !p.isFenced() {
+			r.fail(fmt.Errorf("%w: %s[%d] offset %d: %w", ErrStopped, rec.Topic, rec.Partition, rec.Offset, res.Err))
+		}
 	}
 
 	return false
@@ -248,13 +248,29 @@ func (r *run) handleRecord(p *partition, rec *kgo.Record) bool {
 
 // pause pauses the fetching of p and registers a rewind to rec, which the
 // loop applies before its next dispatch, so that Resume fetches p again from
-// rec; the slices p's worker has not handled yet are dropped.
+// rec; the slices p's worker has not handled yet are dropped. A fenced
+// worker pauses nothing: its partition is gone.
 func (r *run) pause(p *partition, rec *kgo.Record, cause error) {
 	r.mu.Lock()
+	p.mu.Lock()
+
+	if p.fenced {
+		p.mu.Unlock()
+		r.mu.Unlock()
+
+		return
+	}
+
 	r.rewinds[p.tp] = kgo.EpochOffset{Epoch: rec.LeaderEpoch, Offset: rec.Offset}
 	r.client.PauseFetchPartitions(p.tp.kgo())
 	r.c.addPaused(p.tp)
-	p.drop()
+
+	// The pause by ErrorActionPause now holds the fetching instead of the
+	// backpressure; the queued slices come again from rec.
+	p.queue = nil
+	p.queued = 0
+	p.throttled = false
+	p.mu.Unlock()
 
 	if r.wakePoll != nil {
 		r.wakePoll()
@@ -266,14 +282,12 @@ func (r *run) pause(p *partition, rec *kgo.Record, cause error) {
 		slog.Int64("offset", rec.Offset), slog.Any("error", cause))
 }
 
-// revoke stops the workers of the revoked partitions and waits for them:
-// their waits end at once, a record in flight finishes. Past budget the
-// handlers' context is cancelled, so that the rebalance does not wait long
-// enough to kick the member out of the group. The other partitions go on.
+// revoke stops the workers of the revoked partitions and waits for them (see
+// stopPartitions); the other partitions go on.
 // The rewinds of the revoked partitions are dropped once their workers are
 // done (a worker may still pause one): the next owner starts from the
 // committed offset.
-func (r *run) revoke(ctx context.Context, revoked map[string][]int32, budget time.Duration) {
+func (r *run) revoke(ctx context.Context, revoked map[string][]int32, rebalanceTimeout time.Duration) {
 	r.mu.Lock()
 
 	var stopping []*partition
@@ -291,7 +305,7 @@ func (r *run) revoke(ctx context.Context, revoked map[string][]int32, budget tim
 
 	r.mu.Unlock()
 
-	r.stopPartitions(ctx, stopping, budget)
+	r.stopPartitions(ctx, stopping, rebalanceTimeout)
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -309,10 +323,15 @@ func (r *run) stopAll() {
 	r.wg.Wait()
 }
 
-// stopPartitions stops parts and waits for them, cancelling their handlers'
-// context past budget; it resumes the partitions the backpressure paused,
-// since franz-go keeps a pause across rebalances.
-func (r *run) stopPartitions(ctx context.Context, parts []*partition, budget time.Duration) {
+// stopPartitions stops parts and waits for them: their waits end at once, a
+// message in flight finishes. So that the rebalance does not wait long
+// enough to kick the member out of the group, the handlers' context is
+// cancelled at half the rebalance timeout, and at three quarters the
+// workers still running — handlers that ignore their context — are fenced
+// and left behind: whatever they finish is neither committed nor paused,
+// and the message comes again at the next owner. It resumes the partitions
+// the backpressure paused, since franz-go keeps a pause across rebalances.
+func (r *run) stopPartitions(ctx context.Context, parts []*partition, rebalanceTimeout time.Duration) {
 	if len(parts) == 0 {
 		return
 	}
@@ -321,6 +340,16 @@ func (r *run) stopPartitions(ctx context.Context, parts []*partition, budget tim
 		p.stopFn()
 	}
 
+	r.awaitStopped(ctx, parts, rebalanceTimeout)
+
+	for _, p := range parts {
+		p.unthrottle(r.client)
+	}
+}
+
+// awaitStopped waits for the stopped parts, cancelling their handlers'
+// context and then fencing them as stopPartitions describes.
+func (r *run) awaitStopped(ctx context.Context, parts []*partition, rebalanceTimeout time.Duration) {
 	done := make(chan struct{})
 
 	go func() {
@@ -331,24 +360,32 @@ func (r *run) stopPartitions(ctx context.Context, parts []*partition, budget tim
 		close(done)
 	}()
 
-	timer := time.NewTimer(budget)
-	defer timer.Stop()
+	cancelAt := time.NewTimer(rebalanceTimeout / 2) //nolint:mnd // half
+	defer cancelAt.Stop()
+
+	abandonAt := time.NewTimer(rebalanceTimeout * 3 / 4) //nolint:mnd // three quarters
+	defer abandonAt.Stop()
 
 	select {
 	case <-done:
-	case <-timer.C:
+	case <-cancelAt.C:
 		r.c.logger.WarnContext(ctx, "kafka revoke ran out of its budget, cancelling the handlers",
-			slog.Duration("budget", budget))
+			slog.Duration("budget", rebalanceTimeout/2)) //nolint:mnd // half
 
 		for _, p := range parts {
 			p.cancelWork()
 		}
 
-		<-done
-	}
+		select {
+		case <-done:
+		case <-abandonAt.C:
+			r.c.logger.ErrorContext(ctx, "kafka revoke left behind handlers that ignore their context",
+				slog.Duration("rebalance_timeout", rebalanceTimeout))
 
-	for _, p := range parts {
-		p.unthrottle(r.client)
+			for _, p := range parts {
+				p.fence()
+			}
+		}
 	}
 }
 
@@ -366,6 +403,9 @@ type partition struct {
 	work       context.Context //nolint:containedctx // the worker's handler context
 	cancelWork context.CancelFunc
 
+	// lease is the worker's hold on a Concurrency slot.
+	lease lease
+
 	// pauseAt and resumeAt are the queued records at which the
 	// backpressure pauses the partition's fetching and resumes it (below).
 	pauseAt, resumeAt int
@@ -379,6 +419,39 @@ type partition struct {
 	// throttled is set while the backpressure pauses the partition's
 	// fetching (a full queue); distinct from a pause by ErrorActionPause.
 	throttled bool
+	// fenced is set when a revoke left the worker behind: it marks and
+	// pauses nothing any more.
+	fenced bool
+}
+
+// mark marks rec for commit unless the worker is fenced; it reports whether
+// it did.
+func (p *partition) mark(client *kgo.Client, rec *kgo.Record) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if p.fenced {
+		return false
+	}
+
+	client.MarkCommitRecords(rec)
+
+	return true
+}
+
+func (p *partition) fence() {
+	p.mu.Lock()
+	p.fenced = true
+	p.mu.Unlock()
+
+	p.lease.forfeit()
+}
+
+func (p *partition) isFenced() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	return p.fenced
 }
 
 // push queues records for the worker and pauses the fetching of the
@@ -436,17 +509,6 @@ func (p *partition) take(client *kgo.Client) ([]*kgo.Record, bool) {
 	}
 }
 
-// drop discards the queued slices after a pause by ErrorActionPause, which
-// now holds the fetching paused instead of the backpressure.
-func (p *partition) drop() {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	p.queue = nil
-	p.queued = 0
-	p.throttled = false
-}
-
 // unthrottle resumes the fetching the backpressure paused, once the worker
 // has stopped.
 func (p *partition) unthrottle(client *kgo.Client) {
@@ -457,5 +519,78 @@ func (p *partition) unthrottle(client *kgo.Client) {
 		p.throttled = false
 
 		client.ResumeFetchPartitions(p.tp.kgo())
+	}
+}
+
+// lease is a worker's hold on one of the Concurrency slots. The worker takes
+// it for every attempt of a message and releases it while the message waits
+// between attempts, so that a redelivery or transient wait holds up no other
+// partition. A fenced worker forfeits it: its handler, left behind by a
+// revoke, no longer counts against Concurrency, so that it cannot block the
+// workers that follow it.
+type lease struct {
+	slots chan struct{}
+
+	mu        sync.Mutex
+	held      bool
+	forfeited bool
+}
+
+// acquire takes a slot unless ctx is done first; it reports whether it holds
+// one. A forfeited lease takes none.
+func (l *lease) acquire(ctx context.Context) bool {
+	l.mu.Lock()
+	held, forfeited := l.held, l.forfeited
+	l.mu.Unlock()
+
+	switch {
+	case forfeited:
+		return false
+	case held:
+		return true
+	}
+
+	select {
+	case l.slots <- struct{}{}:
+	case <-ctx.Done():
+		return false
+	}
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if l.forfeited {
+		<-l.slots
+
+		return false
+	}
+
+	l.held = true
+
+	return true
+}
+
+func (l *lease) release() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if l.held {
+		<-l.slots
+
+		l.held = false
+	}
+}
+
+// forfeit gives the slot back for good.
+func (l *lease) forfeit() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	l.forfeited = true
+
+	if l.held {
+		<-l.slots
+
+		l.held = false
 	}
 }
