@@ -18,6 +18,7 @@ package etcd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -27,7 +28,6 @@ import (
 	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/stats"
 
 	"github.com/eidon-go/core/config"
@@ -66,6 +66,10 @@ func New(cfg Config, opts ...Option) (*KV, error) {
 	}
 
 	o := newOptions(opts)
+
+	if err := errors.Join(o.metadataErrs...); err != nil {
+		return nil, err
+	}
 
 	if o.tlsConfig != nil {
 		for _, ep := range cfg.Endpoints {
@@ -134,34 +138,6 @@ func clientConfig(cfg Config, o options) clientv3.Config {
 	}
 
 	return ccfg
-}
-
-// metadataInterceptors add md to the outgoing metadata of every unary call
-// and stream (watches are streams).
-func metadataInterceptors(md map[string]string) []grpc.DialOption {
-	pairs := make([]string, 0, len(md)+len(md)) // a key and a value per entry
-	for k, v := range md {
-		pairs = append(pairs, k, v)
-	}
-
-	unary := func(
-		ctx context.Context, method string, req, reply any,
-		cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption,
-	) error {
-		return invoker(metadata.AppendToOutgoingContext(ctx, pairs...), method, req, reply, cc, opts...)
-	}
-
-	stream := func(
-		ctx context.Context, desc *grpc.StreamDesc, cc *grpc.ClientConn,
-		method string, streamer grpc.Streamer, opts ...grpc.CallOption,
-	) (grpc.ClientStream, error) {
-		return streamer(metadata.AppendToOutgoingContext(ctx, pairs...), desc, cc, method, opts...)
-	}
-
-	return []grpc.DialOption{
-		grpc.WithChainUnaryInterceptor(unary),
-		grpc.WithChainStreamInterceptor(stream),
-	}
 }
 
 // NewFromClient returns a KV that uses an existing client, for an

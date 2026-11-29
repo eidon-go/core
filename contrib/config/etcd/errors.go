@@ -7,6 +7,10 @@ var (
 	// New for options that contradict the Config.
 	ErrInvalidConfig = errors.New("etcd: invalid config")
 
+	// ErrInvalidMetadata is wrapped by New for a WithMetadata pair that gRPC
+	// would reject on every call.
+	ErrInvalidMetadata = errors.New("etcd: invalid metadata")
+
 	// ErrNilClient is returned by NewFromClient when the client is nil.
 	ErrNilClient = errors.New("etcd: nil client")
 

@@ -227,6 +227,7 @@ func TestNew_SendsMetadata(t *testing.T) {
 	kv, err := etcd.New(etcd.Config{Endpoints: []string{srv.addr}},
 		etcd.WithMetadata(map[string]string{"X-Client-Name": "draft", "x-client-pod": ""}),
 		etcd.WithMetadata(map[string]string{"x-client-name": "svc", "x-client-version": "1.2.3"}),
+		etcd.WithMetadata(map[string]string{"x-client-version": ""}), // does not remove 1.2.3
 		etcd.WithClientConfig(func(c *clientv3.Config) { built = *c }),
 	)
 	require.NoError(t, err)
@@ -258,6 +259,40 @@ func TestNew_SendsMetadata(t *testing.T) {
 		assert.Equal(t, []string{"1.2.3"}, md.Get("x-client-version"), method)
 		assert.Empty(t, md.Get("x-client-pod"), "%s: empty values are skipped", method)
 	}
+}
+
+// A pair gRPC would reject on every call fails New instead.
+func TestNew_InvalidMetadata(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name  string
+		pairs map[string]string
+	}{
+		{name: "empty key", pairs: map[string]string{"": "v"}},
+		{name: "illegal key character", pairs: map[string]string{"x client": "v"}},
+		{name: "grpc prefix", pairs: map[string]string{"grpc-timeout": "1S"}},
+		{name: "reserved header", pairs: map[string]string{"User-Agent": "svc"}},
+		{name: "pseudo header", pairs: map[string]string{":authority": "svc"}},
+		{name: "non-printable value", pairs: map[string]string{"x-client-name": "a\nb"}},
+		{name: "non-ASCII value", pairs: map[string]string{"x-client-name": "сервис"}},
+		{name: "keys differ only in case", pairs: map[string]string{"X-A": "1", "x-a": "2"}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			_, err := etcd.New(etcd.Config{Endpoints: []string{"127.0.0.1:2379"}}, etcd.WithMetadata(tt.pairs))
+			require.ErrorIs(t, err, etcd.ErrInvalidMetadata)
+		})
+	}
+
+	// A -bin key carries any bytes: gRPC base64-encodes the value.
+	kv, err := etcd.New(etcd.Config{Endpoints: []string{"127.0.0.1:2379"}},
+		etcd.WithMetadata(map[string]string{"x-token-bin": "\x00\xff"}))
+	require.NoError(t, err)
+	require.NoError(t, kv.Close())
 }
 
 // metadataRecorder is a gRPC server that answers every method with

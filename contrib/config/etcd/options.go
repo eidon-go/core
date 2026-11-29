@@ -2,7 +2,10 @@ package etcd
 
 import (
 	"crypto/tls"
+	"fmt"
 	"log/slog"
+	"maps"
+	"slices"
 	"strings"
 
 	clientv3 "go.etcd.io/etcd/client/v3"
@@ -32,6 +35,7 @@ type options struct {
 	propagators    propagation.TextMapPropagator
 	clientFuncs    []func(*clientv3.Config)
 	metadata       map[string]string
+	metadataErrs   []error
 }
 
 func newOptions(opts []Option) options {
@@ -145,9 +149,10 @@ func WithTelemetry(telemetry Telemetry) Option {
 // the client is created, for settings this package does not expose (message
 // size limits, gRPC dial options, retry backoff). The functions run in
 // order. DialOptions already holds the OpenTelemetry stats handler: append
-// to it rather than replace it. Keep DialTimeout positive when Config has
-// credentials: it bounds the authentication, and clientv3 does not bound it
-// otherwise.
+// to it rather than replace it. With WithMetadata it also holds the
+// interceptors that add the metadata, which a replaced slice drops. Keep
+// DialTimeout positive when Config has credentials: it bounds the
+// authentication, and clientv3 does not bound it otherwise.
 func WithClientConfig(f func(*clientv3.Config)) Option {
 	return func(o *options) {
 		if f != nil {
@@ -160,11 +165,37 @@ func WithClientConfig(f func(*clientv3.Config)) Option {
 // watches alike, for example to tell the server who the client is. Keys are
 // lower-cased (gRPC requires it); a pair with an empty value is skipped, so
 // values read from the environment can be passed as they are. Several calls
-// merge, and a later value for the same key wins.
+// merge, and a later non-empty value for the same key wins; an empty one
+// does not remove a value set before.
+//
+// New returns an error wrapping ErrInvalidMetadata for a pair gRPC would
+// reject: a key outside [0-9a-z-_.] once lower-cased, a key reserved by
+// gRPC (grpc-*, content-type, user-agent, te), a value with characters
+// outside printable ASCII unless the key ends in -bin, or two keys of one
+// call that differ only in case.
 func WithMetadata(pairs map[string]string) Option {
 	return func(o *options) {
-		for k, v := range pairs {
+		given := make(map[string]string, len(pairs)) // lower-cased key -> key as given
+
+		for _, k := range slices.Sorted(maps.Keys(pairs)) {
+			v := pairs[k]
 			if v == "" {
+				continue
+			}
+
+			key := strings.ToLower(k)
+			if prev, ok := given[key]; ok {
+				o.metadataErrs = append(o.metadataErrs,
+					fmt.Errorf("%w: keys %q and %q differ only in case", ErrInvalidMetadata, prev, k))
+
+				continue
+			}
+
+			given[key] = k
+
+			if err := validateMetadata(key, v); err != nil {
+				o.metadataErrs = append(o.metadataErrs, err)
+
 				continue
 			}
 
@@ -172,7 +203,7 @@ func WithMetadata(pairs map[string]string) Option {
 				o.metadata = make(map[string]string, len(pairs))
 			}
 
-			o.metadata[strings.ToLower(k)] = v
+			o.metadata[key] = v
 		}
 	}
 }
