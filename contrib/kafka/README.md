@@ -64,8 +64,8 @@ return a.Run(ctx)
 | `Group` | consumer group | required (consumer) |
 | `Topics` | topics to consume | required (consumer) |
 | `Offset` | where a partition without a committed offset starts: `OffsetNewest` or `OffsetOldest` | `OffsetNewest` |
-| `MaxPollRecords` | records taken per poll; rebalances wait while they are handled | `DefaultMaxPollRecords` (500) |
-| `Concurrency` | partitions of a poll handled at once, one goroutine each; a partition's records stay in order | `1` |
+| `MaxPollRecords` | records taken per poll; a partition with this many records waiting for its worker is not fetched until fewer than half wait | `DefaultMaxPollRecords` (500) |
+| `Concurrency` | handler calls at once, one slot per attempt (waits between attempts hold none); every partition has its own worker and its records stay in order | `1` |
 
 TLS goes through `WithTLSConfig`; SASL, compression, partitioners, timeouts and every other
 franz-go setting through `WithKgoOpts`.
@@ -129,22 +129,38 @@ consumer has drained.
 ## Consuming
 
 A `Handler` gets `*Message` (`Topic`, `Partition`, `Offset`, `Key`, `Value`, `Headers`,
-`Timestamp`), in partition order: the partitions of a poll are handled one after another, or up
-to `Concurrency` at once, each on its own goroutine. Its ctx carries the message's process span (a
+`Timestamp`), in partition order. Every assigned partition has its own worker goroutine: the poll
+loop only hands each partition's records to its worker, so a slow partition (a database under
+load) holds up neither the polls nor the other partitions. `Concurrency` bounds how many workers
+run the handler at once (default 1, one handler call at a time: a slow handler then delays the
+other partitions' calls, not their fetching). A slot is held per attempt; the waits between a
+message's attempts (redelivery, transient errors) hold none. A partition whose worker has
+`MaxPollRecords` records waiting is paused and fetched again once fewer than half of them wait
+(backpressure). That is a pause threshold, not an exact limit: a partition holds up to about three
+times `MaxPollRecords` records — the slice being handled, the queue just below the threshold and
+one more poll on top of it — plus what franz-go buffers. franz-go adds a
+resumed partition to the next fetch request to its broker, after the one in flight, which waits
+up to `kgo.FetchMaxWait` (5s) when there is no new data: lower it with `WithKgoOpts` if
+partitions are paused often. Its ctx carries the message's process span (a
 child of the publisher's trace), the publisher's baggage and the values of `Run`'s ctx. A panic in the handler is recovered and treated as an error.
 
 **Commits.** A message is committed once it, and every earlier message of its partition, is
 handled or skipped. Offsets are committed every few seconds, when partitions are revoked in a
 rebalance and when the consumer stops. Delivery is **at least once**: after a crash, a forced stop
 or a lost partition, messages handled since the last commit come again — handlers must be
-idempotent. Rebalances wait while a poll's records are handled (franz-go's
-`BlockRebalanceOnPoll`), so no offset is committed for a partition the member no longer owns. So
-that a rebalance never waits long enough to kick the member out of the group, a poll's records
-get a budget of three quarters of the rebalance timeout (`kgo.RebalanceTimeout`, 60s by default):
-once it runs out — before a record, or instead of a redelivery delay that would end past it — the
-consumer rewinds each partition to its first record not handled and lets the rebalance run; those
-records are fetched again, and a record cut off between its retries goes on with its next attempt,
-so `MaxAttempts` still bounds it.
+idempotent.
+
+**Rebalances.** A rebalance waits only for the partitions it takes away: their workers stop — a
+redelivery or transient wait ends at once, the message in flight finishes — then the handled
+messages are committed. The other partitions' workers go on with the records they hold, but no
+new records are polled until the revoke is done — the wait below plus the commit (franz-go's
+`BlockRebalanceOnPoll`, which keeps records of a revoked partition from reaching a worker). So that the member is not kicked out of
+the group, the wait is bounded by the rebalance timeout (`kgo.RebalanceTimeout`, 60s by default):
+at half of it the handlers' ctx is cancelled; at three quarters a handler that ignores its ctx is
+left behind, and whatever it finishes later is neither committed nor paused; it no longer counts
+against `Concurrency`, so it cannot block the workers that follow it. A message that did
+not finish is not committed and comes again at the partition's next owner. Partitions lost to a
+fatal group error (the member was kicked out) stop the same way, without the commit.
 
 **Errors.** When the handler returns an error, the `ErrorHandler` passed to `NewConsumer` chooses
 an `ErrorAction`. There is no default: choose the strategy for production deliberately. With
@@ -182,8 +198,8 @@ down — is marked with `consume.Transient(err)` (package `github.com/eidon-go/c
 consumer then waits with the transient policy (`WithTransientPolicy`, default
 `consume.TransientPolicy()`: 1s doubling up to 30s, until the stop) and makes the same attempt
 again, without counting it or asking the `ErrorHandler`: an outage neither dead-letters every
-message nor stops the consumer. The partition waits meanwhile, and a wait past the poll's budget
-yields to a rebalance like a redelivery delay. Once the policy's `MaxAttempts` transient failures in
+message nor stops the consumer. The partition waits meanwhile, the others go on; a rebalance that
+takes the partition away ends the wait, like a redelivery delay. Once the policy's `MaxAttempts` transient failures in
 a row are reached, the error counts as a failed attempt.
 
 Write your own `ErrorHandler` for anything else, e.g. skip validation errors and retry the rest

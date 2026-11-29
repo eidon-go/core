@@ -9,10 +9,12 @@ import (
 )
 
 // record is what the consumer's processor handles: the message and the
-// record it comes from, for the process span.
+// record it comes from, for the process span, and the worker's hold on a
+// Concurrency slot, taken for every attempt.
 type record struct {
-	r   *kgo.Record
-	msg *Message
+	r     *kgo.Record
+	msg   *Message
+	lease *lease
 }
 
 // newProcessor builds the processor that runs handler on every record, with

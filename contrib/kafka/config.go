@@ -88,16 +88,29 @@ type ConsumerConfig struct {
 	// OffsetNewest (default, also "") or OffsetOldest, case-insensitive.
 	Offset Offset `json:"offset" yaml:"offset"`
 
-	// MaxPollRecords bounds the records taken per poll. Rebalances wait
-	// while a poll's records are handled (retries included), so keep the
-	// batch small enough to be handled well within the group's rebalance
-	// timeout (franz-go default 60s). Default: DefaultMaxPollRecords.
+	// MaxPollRecords bounds the records taken per poll. A poll's records
+	// are handed to the workers of their partitions; a partition whose
+	// worker has MaxPollRecords records waiting is not fetched until fewer
+	// than half of them wait. That is a pause threshold, not an exact
+	// limit: a partition holds up to about three times MaxPollRecords
+	// records — the slice being handled, the queue just below the threshold
+	// and one more poll on top of it — plus what franz-go buffers. A
+	// resumed partition is fetched with the next fetch request
+	// to its broker, after the one in flight, which waits up to
+	// kgo.FetchMaxWait (5s) when the broker has no new data: lower it via
+	// WithKgoOpts if partitions are paused often. Default:
+	// DefaultMaxPollRecords.
 	MaxPollRecords int `json:"maxPollRecords" yaml:"maxPollRecords"`
 
-	// Concurrency is how many partitions of a poll are handled at once, one
-	// goroutine each; the records of a partition are always handled in
-	// order. A slow partition then no longer holds up the others. Default
-	// (0): 1, one partition after another.
+	// Concurrency is how many partitions are handled at once. Every
+	// assigned partition has its own worker, which handles its records in
+	// order and independent of the other partitions' polls, so a slow
+	// partition holds up neither the fetching nor the progress of the
+	// others beyond Concurrency: it bounds how many workers run the handler
+	// at the same time. A slot is held per attempt; the waits between a
+	// message's attempts (redelivery, transient errors) hold none. Default
+	// (0): 1, one handler call at a time — a slow handler then delays the
+	// others' calls, not their fetching.
 	Concurrency int `json:"concurrency" yaml:"concurrency"`
 }
 

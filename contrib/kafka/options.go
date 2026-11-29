@@ -35,8 +35,8 @@ const (
 
 // DefaultRedeliveryPolicy returns the redelivery policy of a Consumer
 // without WithRedeliveryPolicy: 5 attempts, delays from 100ms doubling up to
-// 2s, 20% jitter — about 1.5 seconds of waiting, short enough not to hold a
-// rebalance for long.
+// 2s, 20% jitter — about 1.5 seconds of waiting, during which the
+// message's partition waits.
 func DefaultRedeliveryPolicy() retry.Policy {
 	return retry.Policy{ //nolint:exhaustruct_v5 // RetryIf and OnRetry unset
 		MaxAttempts:  redeliveryAttempts,
@@ -259,8 +259,8 @@ func WithRedeliveryPolicy(p retry.Policy) Option {
 // consume.Transient — a dependency that is down — before the same attempt is
 // made again, without counting it or asking the ErrorHandler (default
 // consume.TransientPolicy(): 1s doubling up to 30s, until the stop). The
-// partition waits meanwhile; a wait past the poll's budget yields to a
-// rebalance like a redelivery delay does. Once its MaxAttempts transient
+// partition waits meanwhile, the others go on; a rebalance that revokes it
+// ends the wait, like a redelivery delay. Once its MaxAttempts transient
 // failures in a row are reached, the error counts as a failed attempt; a
 // zero Policy counts it at once. Consumer only.
 func WithTransientPolicy(p retry.Policy) Option {

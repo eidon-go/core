@@ -36,6 +36,33 @@ func newCluster(t *testing.T, topics ...string) []string {
 	return cluster.ListenAddrs()
 }
 
+// newPartitionedCluster starts an in-memory Kafka cluster whose testTopic
+// has n partitions; produceTo writes to one of them.
+func newPartitionedCluster(t *testing.T, n int32) []string {
+	t.Helper()
+
+	cluster, err := kfake.NewCluster(kfake.NumBrokers(1), kfake.SeedTopics(n, testTopic))
+	require.NoError(t, err)
+	t.Cleanup(cluster.Close)
+
+	return cluster.ListenAddrs()
+}
+
+// produceTo publishes values to one partition of testTopic, in order.
+func produceTo(t *testing.T, brokers []string, partition int32, values ...string) {
+	t.Helper()
+
+	client, err := kgo.NewClient(kgo.SeedBrokers(brokers...), kgo.RecordPartitioner(kgo.ManualPartitioner()))
+	require.NoError(t, err)
+
+	defer client.Close()
+
+	for _, v := range values {
+		rec := &kgo.Record{Topic: testTopic, Partition: partition, Value: []byte(v)}
+		require.NoError(t, client.ProduceSync(t.Context(), rec).FirstErr())
+	}
+}
+
 // testOptions are quiet, fast options for tests; extra ones come after.
 func testOptions(extra ...kafka.Option) []kafka.Option {
 	return append([]kafka.Option{
