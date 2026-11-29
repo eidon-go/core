@@ -3,6 +3,7 @@ package redis
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -96,23 +97,52 @@ func TestResentScriptCountsOnce(t *testing.T) {
 
 	t.Cleanup(func() { _ = client.Close() })
 
-	// PerHour(1): interval and burst of one hour, in µs.
-	args := []any{int64(time.Hour / time.Microsecond), 1, 1}
-	run := func(id string) []int64 {
+	// One per hour with a burst of burst, in µs.
+	run := func(key, id string, burst int) []int64 {
 		t.Helper()
 
-		reply, err := gcraScript.Run(t.Context(), client, []string{"k"}, append(args, id)...).Int64Slice()
+		reply, err := gcraScript.Run(t.Context(), client, []string{key},
+			int64(time.Hour/time.Microsecond), burst, 1, id, recentCalls).Int64Slice()
 		require.NoError(t, err)
 
 		return reply
 	}
 
-	first := run("call-1")
+	first := run("single", "call-1", 1)
 	assert.Equal(t, int64(1), first[0])
 
-	assert.Equal(t, first, run("call-1"), "a resent call gets its own answer, not a denial")
-	assert.Equal(t, int64(0), run("call-2")[0], "another call is counted against the hour")
-	assert.Equal(t, int64(0), run("")[0], "a Peek sees the hour too")
+	assert.Equal(t, first, run("single", "call-1", 1), "a resent call gets its own answer, not a denial")
+	assert.Equal(t, int64(0), run("single", "call-2", 1)[0], "another call is counted against the hour")
+	assert.Equal(t, int64(0), run("single", "", 1)[0], "a Peek sees the hour too")
+
+	// A, B, then A resent: B's commit must not hide A.
+	assert.Equal(t, int64(1), run("interleaved", "a", 2)[0])
+	assert.Equal(t, int64(1), run("interleaved", "b", 2)[0])
+	assert.Equal(t, int64(1), run("interleaved", "a", 2)[0], "A is still recognised after B")
+	assert.Equal(t, int64(1), run("interleaved", "b", 2)[0], "and so is B")
+	assert.Equal(t, int64(0), run("interleaved", "c", 2)[0], "the burst of two is spent, once each")
+}
+
+func TestRecentCallsAreBounded(t *testing.T) {
+	t.Parallel()
+
+	srv := miniredis.RunT(t)
+	srv.SetTime(time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC))
+
+	client := goredis.NewClient(&goredis.Options{Addr: srv.Addr()})
+
+	t.Cleanup(func() { _ = client.Close() })
+
+	ids := []string{"c1", "c2", "c3", "c4", "c5", "c6"}
+	for _, id := range ids {
+		_, err := gcraScript.Run(t.Context(), client, []string{"k"},
+			int64(time.Hour/time.Microsecond), 100, 1, id, recentCalls).Int64Slice()
+		require.NoError(t, err)
+	}
+
+	stored, err := client.Get(t.Context(), "k").Result()
+	require.NoError(t, err)
+	assert.True(t, strings.HasSuffix(stored, ":c6,c5,c4,c3"), stored)
 }
 
 func TestUnavailableKeepsAPassedDeadline(t *testing.T) {

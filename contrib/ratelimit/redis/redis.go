@@ -29,13 +29,23 @@ var ErrInvalidConfig = errors.New("ratelimit/redis: invalid config")
 // errBadReply is wrapped when the script answers something unexpected.
 var errBadReply = errors.New("ratelimit/redis: unexpected script reply")
 
-// replyLen is the number of values of a script reply.
-const replyLen = 4
+const (
+	// replyLen is the number of values of a script reply.
+	replyLen = 4
+
+	// callIDLen is the length of a call id: 60 random bits in base32, unique
+	// among the few calls of one key a retry can meet.
+	callIDLen = 12
+)
 
 // Limiter counts in Redis. One call is one round trip: a Lua script on one
 // key, <Prefix>:{<sha256(subject)>}:<rule>. Every counting call carries a
-// random id, stored with the state: a script go-redis resends after a broken
-// connection is recognised and counted once, not denied by its own first run. The braces are a cluster hash
+// random id; the key keeps the ids of its last 4 counted calls with the state.
+// A script go-redis resends after a broken connection is recognised and
+// answered "allowed" once more instead of being counted twice and denied by
+// its own first run — unless more than 3 other calls of the same subject and
+// rule were counted between the first run and the retry (a retry comes within
+// Config.Timeout). The braces are a cluster hash
 // tag: every rule of one subject lives in one slot, so several of them can
 // later be checked in one script. The key holds one timestamp and expires
 // once the subject is back to its full burst. The script computes RetryAfter
@@ -142,11 +152,11 @@ func (l *Limiter) run(
 
 	callID := "" // Peek: count nothing
 	if count {
-		callID = rand.Text() // makes a resent script (go-redis retries) count once
+		callID = rand.Text()[:callIDLen] // makes a resent script (go-redis retries) count once
 	}
 
 	reply, err := gcraScript.Run(ctx, l.client, []string{l.key(rule, subject)},
-		gcra.Interval(limit.Period, limit.Rate), limit.EffectiveBurst(), n, callID).Int64Slice()
+		gcra.Interval(limit.Period, limit.Rate), limit.EffectiveBurst(), n, callID, recentCalls).Int64Slice()
 	if err != nil {
 		return ratelimit.Result{}, unavailable(ctx, err)
 	}

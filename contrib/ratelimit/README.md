@@ -190,9 +190,11 @@ cluster, Sentinel), **Redis ≥ 5**. No I/O in the constructor; the script is lo
 - The script reads the server's clock (`TIME`) and computes `RetryAfter` / `ResetAfter` itself, so
   neither the clocks of the instances nor replica expiry matter. Keys expire once the subject is
   back to its full burst.
-- Every counting call carries a random id, stored with the state. go-redis resends a command when
-  the connection breaks before the reply (`MaxRetries`); the resent script recognises its own id
-  and returns its first answer instead of being counted twice and denied.
+- Every counting call carries a random id; the key keeps the ids of its last 4 counted calls with
+  the state (about 70 bytes a key). go-redis resends a command when the connection breaks before
+  the reply (`MaxRetries`); the resent script finds its id and answers "allowed" again instead of
+  being counted twice and denied — unless more than 3 other calls of the same subject and rule
+  were counted between the first run and the retry, which comes within `Timeout`.
 
 | `Config` field | Default | |
 |---|---|---|
