@@ -15,9 +15,6 @@
 // and client; handlers call a Limiter directly for limits whose subject is in
 // the request body (an email at sign-in), and with Peek for limits that count
 // only some outcomes (failed sign-ins).
-//
-// Draft: the API is up for review; Allow, AllowN, Peek and Reset are not
-// implemented yet and return errNotImplemented.
 package ratelimit
 
 import (
@@ -47,9 +44,6 @@ var (
 	// call ended (the client went away), the error wraps ctx.Err() too, so
 	// errors.Is(err, context.Canceled) tells it from an outage.
 	ErrUnavailable = errors.New("ratelimit: store unavailable")
-
-	// errNotImplemented marks the bodies of this API draft.
-	errNotImplemented = errors.New("ratelimit: not implemented")
 )
 
 // Limit allows Rate requests per Period, Burst of them at once.

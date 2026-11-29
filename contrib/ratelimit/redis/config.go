@@ -21,7 +21,10 @@ type Config struct {
 
 	// Timeout bounds one call to the store: a Redis that hangs must not hold
 	// every request for the client's read timeout. Default DefaultTimeout;
-	// < 0: none (the ctx deadline only).
+	// < 0: none (the ctx deadline only). It is a context deadline, which
+	// go-redis honors only with ContextTimeoutEnabled on the client (the redis
+	// module's Client turns it on); without it the client's ReadTimeout and
+	// WriteTimeout bound the call.
 	Timeout time.Duration `json:"timeout" yaml:"timeout"`
 }
 

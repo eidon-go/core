@@ -4,9 +4,13 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"slices"
 	"strings"
 
+	"go.opentelemetry.io/otel/attribute"
+
 	"github.com/eidon-go/core/contrib/ratelimit"
+	"github.com/eidon-go/core/contrib/ratelimit/internal/telemetry"
 )
 
 // DefaultRule is the rule name of Rules.Default in the limiter's keys and
@@ -105,4 +109,94 @@ func (r *Rules) Validate() error {
 	}
 
 	return errors.Join(errs...)
+}
+
+// compiled are valid Rules prepared for matching, rule names prefixed.
+type compiled struct {
+	enabled  bool
+	shadow   bool
+	exemptOf []netip.Prefix
+	def      *compiledRule
+	exact    map[string]*compiledRule
+	prefixes []*compiledRule // paths ending in "/", longest first
+}
+
+type compiledRule struct {
+	Rule
+
+	path string // "" for Default
+	name string // the limiter's rule name
+}
+
+// compile prepares valid rules; nil for nil rules.
+func compile(rules *Rules, name string) *compiled {
+	if rules == nil {
+		return nil
+	}
+
+	prefixed := func(rule string) string {
+		if name == "" {
+			return rule
+		}
+
+		return name + ":" + rule
+	}
+
+	c := &compiled{
+		enabled:  rules.Enabled,
+		shadow:   rules.Shadow,
+		exemptOf: slices.Clone(rules.Exempt),
+		def:      nil,
+		exact:    make(map[string]*compiledRule, len(rules.Routes)),
+		prefixes: nil,
+	}
+
+	if rules.Default != nil {
+		c.def = &compiledRule{Rule: *rules.Default, path: "", name: prefixed(DefaultRule)}
+	}
+
+	for _, route := range rules.Routes {
+		rule := &compiledRule{Rule: route.Rule, path: route.Path, name: prefixed(route.Path)}
+		c.exact[route.Path] = rule
+
+		if strings.HasSuffix(route.Path, "/") {
+			c.prefixes = append(c.prefixes, rule)
+		}
+	}
+
+	slices.SortFunc(c.prefixes, func(a, b *compiledRule) int { return len(b.path) - len(a.path) })
+
+	return c
+}
+
+// match returns the rules that count a request to path: the most specific
+// route, then Default.
+func (c *compiled) match(path string) []*compiledRule {
+	matched := make([]*compiledRule, 0, 2) //nolint:mnd // a route and the default
+
+	if rule, ok := c.exact[path]; ok {
+		matched = append(matched, rule)
+	} else {
+		for _, rule := range c.prefixes {
+			if strings.HasPrefix(path, rule.path) {
+				matched = append(matched, rule)
+
+				break
+			}
+		}
+	}
+
+	if c.def != nil {
+		matched = append(matched, c.def)
+	}
+
+	return matched
+}
+
+func (c *compiled) exempt(addr netip.Addr) bool {
+	return trusted(addr, c.exemptOf)
+}
+
+func ruleAttr(rule string) attribute.KeyValue {
+	return telemetry.RuleKey.String(rule)
 }

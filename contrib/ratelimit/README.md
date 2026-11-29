@@ -1,9 +1,5 @@
 # ratelimit
 
-> **Draft.** This module is an API proposal: the types, options, validation and documentation are
-> final candidates for review; `Allow`, `AllowN`, `Peek`, `Reset`, the middleware and `ClientIP` are
-> not implemented yet.
-
 Rate limiting with the generic cell rate algorithm (GCRA): at most `Rate` requests per `Period`
 per subject, `Burst` of them at once, counted in Redis (shared by every instance of a service) or
 in process memory. The [`middleware`](#middleware) sub-package limits an `http.Handler` — Connect
@@ -78,6 +74,13 @@ The limit is an argument of every call, not of the limiter, so it can change at 
 hot-reloaded config). A change applies to the next call with the state counted so far: raising
 a limit lets a limited subject through sooner, lowering it does not forgive what was counted.
 There is no window in the key, so a change of `Period` keeps the counters too.
+
+The state is a point in time, not a count, so "sooner" is measured in the new limit's terms: a
+subject held for a minute by 1 per minute is held for 6 seconds by 10 per minute (the minute is
+ten of its requests), and passes at once only when the new `Burst` covers that minute.
+
+Both limiters count in whole microseconds and make the same decisions for the same calls (one
+test suite runs against both).
 
 A request that is not allowed is not counted: a client that keeps retrying while limited is
 not limited for longer.
@@ -157,8 +160,13 @@ When the call's `ctx` ended (the client went away), the error also wraps `ctx.Er
 ### Memory
 
 `ratelimit.NewMemory(opts...)` counts in process memory with the same results as Redis: tests
-and single-instance services. Entries back to their full burst are swept on later calls, so
-memory stays bounded by the active subjects. No goroutines, no shutdown.
+and single-instance services. A subject back to its full burst carries no state; whenever the
+entries have doubled since the last sweep (from 1024 on), such entries are dropped, so memory
+stays bounded by the active subjects — also when clients rotate addresses. No goroutines, no
+shutdown.
+
+In tests of a service, `NewMemory(ratelimit.WithClock(clock))` is the fake: the same decisions as
+Redis, on a clock the test moves.
 
 | Option | Default | |
 |---|---|---|
@@ -180,7 +188,7 @@ cluster, Sentinel), **Redis ≥ 5**. No I/O in the constructor; the script is lo
 | `Config` field | Default | |
 |---|---|---|
 | `Prefix` | **required** | starts every key; unique per service and environment (`"prod:billing"`) — two services with the same prefix on one Redis count one client address together. No trailing `:`, no `{` `}` |
-| `Timeout` | 100ms (`DefaultTimeout`); < 0: none | bounds one call to the store, so a Redis that hangs does not hold every request |
+| `Timeout` | 100ms (`DefaultTimeout`); < 0: none | bounds one call to the store, so a Redis that hangs does not hold every request. A context deadline: go-redis honors it only with `ContextTimeoutEnabled` on the client — the redis module's `Client` turns it on; set it on a client of your own, or the client's `ReadTimeout` (3s by default) bounds the call instead |
 
 `Config.Validate` reports every problem at once (each wraps `rlredis.ErrInvalidConfig`).
 
@@ -201,7 +209,7 @@ Metrics (no subject in any attribute: unbounded cardinality, personal data):
 | Instrument | Attributes | |
 |---|---|---|
 | `ratelimit.decisions` (counter) | `ratelimit.rule`, `ratelimit.result` = `allowed` \| `limited` \| `error` | every `Allow`/`AllowN` |
-| `ratelimit.duration` (histogram, s) | `ratelimit.rule` | time of a store call |
+| `ratelimit.duration` (histogram, s) | `ratelimit.rule` | time of a store call (`Allow`, `AllowN`, `Peek`, `Reset`) |
 | `ratelimit.shadowed` (counter, middleware) | `ratelimit.rule` | requests a shadow rule let through |
 
 ## Middleware

@@ -7,12 +7,14 @@ require (
 	github.com/eidon-go/core/contrib/config/etcd v0.0.0
 	github.com/eidon-go/core/contrib/kafka v0.0.0
 	github.com/eidon-go/core/contrib/rabbitmq v0.0.0
+	github.com/eidon-go/core/contrib/ratelimit v0.0.0
 	github.com/eidon-go/core/contrib/river v0.0.0
 	github.com/eidon-go/core/contrib/sql v0.1.0-rc.2
 	github.com/go-sql-driver/mysql v1.10.2
 	github.com/google/uuid v1.6.0
 	github.com/jackc/pgx/v5 v5.10.0
 	github.com/rabbitmq/amqp091-go v1.17.0
+	github.com/redis/go-redis/v9 v9.7.3
 	github.com/riverqueue/river v0.47.0
 	github.com/riverqueue/river/riverdriver/riverpgxv5 v0.47.0
 	github.com/stretchr/testify v1.12.1
@@ -22,6 +24,7 @@ require (
 	github.com/testcontainers/testcontainers-go/modules/mysql v0.45.0
 	github.com/testcontainers/testcontainers-go/modules/postgres v0.45.0
 	github.com/testcontainers/testcontainers-go/modules/rabbitmq v0.45.0
+	github.com/testcontainers/testcontainers-go/modules/redis v0.45.0
 	github.com/twmb/franz-go v1.22.3
 	go.etcd.io/etcd/client/v3 v3.6.16
 )
@@ -41,6 +44,7 @@ require (
 	github.com/coreos/go-semver v0.3.1 // indirect
 	github.com/coreos/go-systemd/v22 v22.5.0 // indirect
 	github.com/cpuguy83/dockercfg v0.3.2 // indirect
+	github.com/dgryski/go-rendezvous v0.0.0-20200823014737-9f7001d12a5f // indirect
 	github.com/distribution/reference v0.6.0 // indirect
 	github.com/docker/go-connections v0.8.2 // indirect
 	github.com/docker/go-units v0.5.0 // indirect
@@ -120,6 +124,7 @@ replace (
 	github.com/eidon-go/core/contrib/config/etcd => ../../contrib/config/etcd
 	github.com/eidon-go/core/contrib/kafka => ../../contrib/kafka
 	github.com/eidon-go/core/contrib/rabbitmq => ../../contrib/rabbitmq
+	github.com/eidon-go/core/contrib/ratelimit => ../../contrib/ratelimit
 	github.com/eidon-go/core/contrib/river => ../../contrib/river
 	github.com/eidon-go/core/contrib/sql => ../../contrib/sql
 )
