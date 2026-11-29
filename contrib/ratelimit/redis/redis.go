@@ -4,30 +4,49 @@
 //
 // It runs on a go-redis UniversalClient (single node, cluster, Sentinel) and
 // needs Redis 5 or later: the script reads the server's clock with TIME.
-//
-// Draft: the API is up for review; the Limiter methods validate their
-// arguments and are not implemented yet.
 package redis
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"time"
 
 	goredis "github.com/redis/go-redis/v9"
 
 	"github.com/eidon-go/core/contrib/ratelimit"
+	"github.com/eidon-go/core/contrib/ratelimit/internal/gcra"
+	"github.com/eidon-go/core/contrib/ratelimit/internal/telemetry"
 )
 
 // ErrInvalidConfig is wrapped by every Config.Validate error and returned by
 // New for a nil client.
 var ErrInvalidConfig = errors.New("ratelimit/redis: invalid config")
 
-// errNotImplemented marks the bodies of this API draft.
-var errNotImplemented = errors.New("ratelimit/redis: not implemented")
+// errBadReply is wrapped when the script answers something unexpected.
+var errBadReply = errors.New("ratelimit/redis: unexpected script reply")
+
+const (
+	// replyLen is the number of values of a script reply.
+	replyLen = 4
+
+	// callIDLen is the length of a call id: 60 random bits in base32, unique
+	// among the few calls of one key a retry can meet.
+	callIDLen = 12
+)
 
 // Limiter counts in Redis. One call is one round trip: a Lua script on one
-// key, <Prefix>:{<sha256(subject)>}:<rule>. The braces are a cluster hash
+// key, <Prefix>:{<sha256(subject)>}:<rule>. Every counting call carries a
+// random id; the key keeps the ids of its last 4 counted calls with the state.
+// A script go-redis resends after a broken connection is recognised and
+// answered "allowed" once more instead of being counted twice and denied by
+// its own first run — unless more than 3 other calls of the same subject and
+// rule were counted between the first run and the retry (it is then denied),
+// or the key expired in between (it is then counted again). A retry comes
+// within Config.Timeout, so both are rare. The braces are a cluster hash
 // tag: every rule of one subject lives in one slot, so several of them can
 // later be checked in one script. The key holds one timestamp and expires
 // once the subject is back to its full burst. The script computes RetryAfter
@@ -40,9 +59,9 @@ var errNotImplemented = errors.New("ratelimit/redis: not implemented")
 // created it (the redis module's Client). Register the servers that use the
 // limiter after that client, so they shut down first.
 type Limiter struct {
-	client goredis.UniversalClient
-	cfg    Config
-	opts   options
+	client  goredis.UniversalClient
+	cfg     Config
+	metrics *telemetry.Metrics
 }
 
 var _ ratelimit.Limiter = (*Limiter)(nil)
@@ -58,7 +77,9 @@ func New(client goredis.UniversalClient, cfg Config, opts ...Option) (*Limiter, 
 		return nil, err
 	}
 
-	return &Limiter{client: client, cfg: cfg.withDefaults(), opts: newOptions(opts)}, nil
+	o := newOptions(opts)
+
+	return &Limiter{client: client, cfg: cfg.withDefaults(), metrics: telemetry.NewMetrics(o.meterProvider)}, nil
 }
 
 // Allow implements ratelimit.Limiter.
@@ -68,7 +89,7 @@ func (l *Limiter) Allow(ctx context.Context, rule, subject string, limit ratelim
 
 // AllowN implements ratelimit.Limiter.
 func (l *Limiter) AllowN(
-	_ context.Context,
+	ctx context.Context,
 	rule, subject string,
 	limit ratelimit.Limit,
 	n int,
@@ -77,23 +98,125 @@ func (l *Limiter) AllowN(
 		return ratelimit.Result{}, fmt.Errorf("ratelimit/redis: %w", err)
 	}
 
-	return ratelimit.Result{}, errNotImplemented
+	start := time.Now()
+	res, err := l.run(ctx, rule, subject, limit, n, true)
+
+	l.metrics.Record(ctx, rule, start, true, resultName(res, err))
+
+	return res, err
 }
 
 // Peek implements ratelimit.Limiter.
-func (l *Limiter) Peek(_ context.Context, rule, subject string, limit ratelimit.Limit) (ratelimit.Result, error) {
+func (l *Limiter) Peek(ctx context.Context, rule, subject string, limit ratelimit.Limit) (ratelimit.Result, error) {
 	if err := ratelimit.ValidateCall(rule, subject, limit, 1); err != nil {
 		return ratelimit.Result{}, fmt.Errorf("ratelimit/redis: %w", err)
 	}
 
-	return ratelimit.Result{}, errNotImplemented
+	start := time.Now()
+	res, err := l.run(ctx, rule, subject, limit, 1, false)
+
+	l.metrics.Record(ctx, rule, start, false, "")
+
+	return res, err
 }
 
 // Reset implements ratelimit.Limiter.
-func (l *Limiter) Reset(_ context.Context, rule, subject string) error {
+func (l *Limiter) Reset(ctx context.Context, rule, subject string) error {
 	if err := ratelimit.ValidateKey(rule, subject); err != nil {
 		return fmt.Errorf("ratelimit/redis: %w", err)
 	}
 
-	return errNotImplemented
+	ctx, cancel := l.withTimeout(ctx)
+	defer cancel()
+
+	start := time.Now()
+	err := l.client.Del(ctx, l.key(rule, subject)).Err()
+
+	l.metrics.Record(ctx, rule, start, false, "")
+
+	if err != nil {
+		return unavailable(ctx, err)
+	}
+
+	return nil
+}
+
+func (l *Limiter) run(
+	ctx context.Context,
+	rule, subject string,
+	limit ratelimit.Limit,
+	n int,
+	count bool,
+) (ratelimit.Result, error) {
+	ctx, cancel := l.withTimeout(ctx)
+	defer cancel()
+
+	callID := "" // Peek: count nothing
+	if count {
+		callID = rand.Text()[:callIDLen] // makes a resent script (go-redis retries) count once
+	}
+
+	reply, err := gcraScript.Run(ctx, l.client, []string{l.key(rule, subject)},
+		gcra.Interval(limit.Period, limit.Rate), limit.EffectiveBurst(), n, callID, recentCalls).Int64Slice()
+	if err != nil {
+		return ratelimit.Result{}, unavailable(ctx, err)
+	}
+
+	if len(reply) != replyLen {
+		return ratelimit.Result{}, unavailable(ctx, fmt.Errorf("%w: %v", errBadReply, reply))
+	}
+
+	limit.Burst = limit.EffectiveBurst()
+
+	return ratelimit.Result{
+		Allowed:    reply[0] == 1,
+		Limit:      limit,
+		Remaining:  int(reply[1]),
+		RetryAfter: time.Duration(reply[2]) * time.Microsecond,
+		ResetAfter: time.Duration(reply[3]) * time.Microsecond,
+	}, nil
+}
+
+func (l *Limiter) withTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
+	if l.cfg.Timeout < 0 {
+		return ctx, func() {}
+	}
+
+	return context.WithTimeout(ctx, l.cfg.Timeout)
+}
+
+// key is <Prefix>:{<sha256(subject)>}:<rule>.
+func (l *Limiter) key(rule, subject string) string {
+	sum := sha256.Sum256([]byte(subject))
+
+	return l.cfg.Prefix + ":{" + hex.EncodeToString(sum[:]) + "}:" + rule
+}
+
+// unavailable wraps a store error. When ctx ended (the caller's cancel, its
+// deadline or Config.Timeout), its error joins the chain — go-redis may report
+// it as a network timeout — so errors.Is(err, context.Canceled) tells a client
+// that went away from an outage. A deadline that has passed counts as ended
+// even before ctx's timer fired: the socket deadline may fire first.
+func unavailable(ctx context.Context, err error) error {
+	cerr := ctx.Err()
+	if deadline, ok := ctx.Deadline(); cerr == nil && ok && !time.Now().Before(deadline) {
+		cerr = context.DeadlineExceeded
+	}
+
+	if cerr != nil && !errors.Is(err, cerr) {
+		return fmt.Errorf("%w: %w (%w)", ratelimit.ErrUnavailable, err, cerr)
+	}
+
+	return fmt.Errorf("%w: %w", ratelimit.ErrUnavailable, err)
+}
+
+func resultName(res ratelimit.Result, err error) string {
+	switch {
+	case err != nil:
+		return telemetry.ResultError
+	case res.Allowed:
+		return telemetry.ResultAllowed
+	default:
+		return telemetry.ResultLimited
+	}
 }

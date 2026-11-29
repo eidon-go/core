@@ -13,19 +13,26 @@
 //
 // The probes of an http2.Server with WithProbes are answered before any
 // middleware, so they are never limited.
-//
-// Draft: the API is up for review; the middleware passes every request through
-// and ClientIP / ClientSubject are not implemented yet.
 package middleware
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
-	"net/netip"
+	"strconv"
+	"sync/atomic"
+
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/metric"
+	"go.opentelemetry.io/otel/metric/noop"
 
 	"github.com/eidon-go/core/contrib/ratelimit"
 )
+
+// scopeName is the instrumentation scope of the middleware's metric.
+const scopeName = "github.com/eidon-go/core/contrib/ratelimit/middleware"
 
 var (
 	// ErrInvalidConfig is returned by New for a nil limiter or rules source.
@@ -35,8 +42,8 @@ var (
 	ErrInvalidRules = errors.New("ratelimit/middleware: invalid rules")
 )
 
-// Decision describes a rejected request (WithOnLimited) or a shadowed one
-// (logs).
+// Decision describes a rejected request, for WithOnLimited. A shadow rule
+// never rejects, so it never makes one.
 type Decision struct {
 	// Rule is the rule name: DefaultRule or the Path of the matching Route,
 	// after the WithName prefix.
@@ -44,9 +51,6 @@ type Decision struct {
 
 	// Result is the limiter's decision; the zero value when Err is set.
 	Result ratelimit.Result
-
-	// Shadow reports that the request was let through by a shadow rule.
-	Shadow bool
 
 	// Err is the store error of a fail-closed rule: the request is rejected
 	// because the limit could not be checked, not because it was exceeded.
@@ -69,7 +73,8 @@ type Decision struct {
 //
 // When the store fails, a rule passes the request and logs (fail open),
 // unless it is FailClosed: then the request is rejected with Decision.Err
-// set. A shadow rule never rejects, FailClosed or not.
+// set. A shadow rule never rejects, FailClosed or not. A request whose client
+// went away (its context ended) passes without a log.
 //
 // rules is called on every request and must be cheap and safe for concurrent
 // use: typically the Load of an atomic.Pointer the service replaces when its
@@ -100,29 +105,220 @@ func New(
 		return nil, err
 	}
 
-	if err := rules().Validate(); err != nil {
+	first := rules()
+	if err := first.Validate(); err != nil {
 		return nil, err
 	}
 
-	return func(next http.Handler) http.Handler { return next }, nil
+	shadowed, err := o.meterProvider.Meter(scopeName).Int64Counter("ratelimit.shadowed",
+		metric.WithDescription("Requests a shadow rate limit rule let through."),
+		metric.WithUnit("{request}"))
+	if err != nil {
+		otel.Handle(err)
+
+		shadowed, _ = noop.NewMeterProvider().Meter(scopeName).Int64Counter("ratelimit.shadowed")
+	}
+
+	handler := &limiterMiddleware{
+		limiter:  limiter,
+		rules:    rules,
+		opts:     o,
+		logs:     newLogThrottle(o.logger),
+		shadowed: shadowed,
+		state:    atomic.Pointer[rulesState]{},
+	}
+	handler.state.Store(&rulesState{seen: first, active: compile(first, o.name)})
+
+	return handler.wrap, nil
 }
 
-// ClientIP returns the address of the client of r. It is the peer of the
-// connection (r.RemoteAddr), unless that peer is a trusted proxy: then it is
-// the rightmost X-Forwarded-For entry that is not a trusted proxy (several
-// X-Forwarded-For fields are read as one list), or the leftmost entry when
-// every entry is a trusted proxy. Entries left of it are written by the
-// client and never believed. An unparsable entry ends the walk: ok is false
-// rather than a guess. Forwarded (RFC 7239) and
-// X-Real-IP are not read. An IPv4-mapped IPv6 address is returned as IPv4.
-// ok is false when no valid address is found.
-func ClientIP(_ *http.Request, _ ...netip.Prefix) (netip.Addr, bool) {
-	return netip.Addr{}, false
+type limiterMiddleware struct {
+	limiter  ratelimit.Limiter
+	rules    func() *Rules
+	opts     options
+	logs     *logThrottle
+	shadowed metric.Int64Counter
+	state    atomic.Pointer[rulesState]
 }
 
-// ClientSubject is the default subject: ClientIP, with an IPv6 address cut to
-// its leading ipv6Bits bits (IPv4-mapped addresses are IPv4 and are not cut);
-// "" when there is no valid address.
-func ClientSubject(_ *http.Request, _ int, _ ...netip.Prefix) string {
-	return ""
+// rulesState is the last *Rules seen and the compiled rules in force.
+type rulesState struct {
+	seen   *Rules
+	active *compiled // nil: pass everything
+}
+
+func (l *limiterMiddleware) wrap(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if l.limit(w, r) {
+			next.ServeHTTP(w, r)
+		}
+	})
+}
+
+// current returns the compiled rules for the *Rules the source returns now,
+// validating a new pointer once.
+func (l *limiterMiddleware) current(ctx context.Context) *compiled {
+	for {
+		// The state first, then the source: a source read older than the state
+		// can then only lose the swap below, never replace newer rules.
+		state := l.state.Load()
+		rules := l.rules()
+
+		if state.seen == rules {
+			return state.active
+		}
+
+		next := &rulesState{seen: rules, active: state.active}
+
+		if err := rules.Validate(); err != nil {
+			l.opts.logger.ErrorContext(ctx, "rate limit rules ignored, the last valid rules stay",
+				slog.Any("error", err))
+		} else {
+			next.active = compile(rules, l.opts.name)
+		}
+
+		if l.state.CompareAndSwap(state, next) {
+			return next.active
+		}
+		// Another request changed the state meanwhile: read both again.
+	}
+}
+
+// limit counts r and reports whether it may pass; when not, it has answered.
+func (l *limiterMiddleware) limit(w http.ResponseWriter, r *http.Request) bool {
+	ctx := r.Context()
+
+	rules := l.current(ctx)
+	if rules == nil || !rules.enabled {
+		return true
+	}
+
+	subject := l.subject(r, rules)
+	if subject == "" {
+		return true
+	}
+
+	var items []counted
+
+	for _, rule := range rules.match(r.URL.Path) {
+		rejected, item := l.check(ctx, rules, rule, subject)
+		if item != nil {
+			items = append(items, *item)
+		}
+
+		if rejected != nil {
+			l.writeHeaders(w, items)
+			l.reject(w, r, *rejected)
+
+			return false
+		}
+	}
+
+	l.writeHeaders(w, items)
+
+	return true
+}
+
+// subject returns who r is counted for; "" for an exempt client or a request
+// without a subject.
+func (l *limiterMiddleware) subject(r *http.Request, rules *compiled) string {
+	addr, hasAddr := ClientIP(r, l.opts.trustedProxies...)
+	if hasAddr && rules.exempt(addr) {
+		return ""
+	}
+
+	client := ""
+	if hasAddr {
+		client = subjectOf(addr, l.opts.ipv6Bits)
+	}
+
+	if l.opts.subject == nil {
+		return client
+	}
+
+	return l.opts.subject(r, client)
+}
+
+func (l *limiterMiddleware) writeHeaders(w http.ResponseWriter, items []counted) {
+	if l.opts.headers {
+		setRateLimitHeaders(w.Header(), items)
+	}
+}
+
+// check counts the request against rule. rejected is set when the request
+// must not pass, item when the limiter decided.
+func (l *limiterMiddleware) check(
+	ctx context.Context,
+	rules *compiled,
+	rule *compiledRule,
+	subject string,
+) (*Decision, *counted) {
+	shadow := rules.shadow || rule.Shadow
+
+	res, err := l.limiter.Allow(ctx, rule.name, subject, rule.Limit)
+	if err != nil {
+		return l.failed(ctx, rule, shadow, err), nil
+	}
+
+	item := &counted{rule: rule.name, result: res}
+
+	if res.Allowed {
+		return nil, item
+	}
+
+	if shadow {
+		l.shadowed.Add(ctx, 1, metric.WithAttributes(ruleAttr(rule.name)))
+		l.logs.log(ctx, slog.LevelInfo, rule.name, kindShadowed,
+			"rate limit exceeded, shadow rule let the request through",
+			slog.Duration("retry_after", res.RetryAfter))
+
+		return nil, item
+	}
+
+	return &Decision{Rule: rule.name, Result: res, Err: nil}, item
+}
+
+// failed handles a limiter error and returns the rejection, if any: invalid
+// limits and gone clients pass, store errors pass unless the rule fails
+// closed.
+func (l *limiterMiddleware) failed(ctx context.Context, rule *compiledRule, shadow bool, err error) *Decision {
+	switch {
+	case ctx.Err() != nil:
+		return nil
+	case errors.Is(err, ratelimit.ErrInvalidLimit), errors.Is(err, ratelimit.ErrInvalidKey):
+		l.logs.log(ctx, slog.LevelError, rule.name, kindInvalidLimit, "rate limit not checked: invalid limit",
+			slog.Any("error", err))
+
+		return nil
+	}
+
+	failClosed := rule.FailClosed && !shadow
+
+	l.logs.log(ctx, slog.LevelError, rule.name, kindStoreError, "rate limit not checked: store unavailable",
+		slog.Any("error", err), slog.Bool("fail_closed", failClosed))
+
+	if !failClosed {
+		return nil
+	}
+
+	var none ratelimit.Result
+
+	return &Decision{Rule: rule.name, Result: none, Err: err}
+}
+
+func (l *limiterMiddleware) reject(w http.ResponseWriter, r *http.Request, d Decision) {
+	if l.opts.onLimited != nil {
+		l.opts.onLimited(w, r, d)
+
+		return
+	}
+
+	if d.Err != nil {
+		http.Error(w, "rate limit unavailable", http.StatusServiceUnavailable)
+
+		return
+	}
+
+	w.Header().Set("Retry-After", strconv.Itoa(ceilSeconds(d.Result.RetryAfter)))
+	http.Error(w, "too many requests", http.StatusTooManyRequests)
 }

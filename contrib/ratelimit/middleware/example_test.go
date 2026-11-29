@@ -1,8 +1,10 @@
 package middleware_test
 
 import (
+	"context"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"sync/atomic"
 	"time"
 
@@ -27,23 +29,36 @@ func ExampleNew() {
 		},
 		Routes: []rlmw.Route{{
 			Path: "/billing.v1.InvoiceService/Create",
-			Rule: rlmw.Rule{Limit: ratelimit.PerMinute(30), Shadow: false, FailClosed: false},
+			Rule: rlmw.Rule{Limit: ratelimit.PerMinute(2), Shadow: false, FailClosed: false},
 		}},
 		Exempt: nil,
 	})
 
-	limit, err := rlmw.New(limiter, rules.Load, rlmw.WithName("public"))
+	limit, err := rlmw.New(limiter, rules.Load)
 	if err != nil {
 		fmt.Println(err)
 
 		return
 	}
 
-	handler := limit(http.NotFoundHandler())
-	_ = handler
+	handler := limit(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
 
-	fmt.Println("ready")
-	// Output: ready
+	for range 3 {
+		r := httptest.NewRequestWithContext(context.Background(), http.MethodPost,
+			"/billing.v1.InvoiceService/Create", nil)
+		r.RemoteAddr = "203.0.113.7:4000"
+
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, r)
+
+		fmt.Println(rec.Code, "Retry-After:", rec.Header().Get("Retry-After") != "")
+	}
+	// Output:
+	// 200 Retry-After: false
+	// 200 Retry-After: false
+	// 429 Retry-After: true
 }
 
 // Authenticated requests are counted per user, anonymous ones per client
