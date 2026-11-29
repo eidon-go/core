@@ -3,6 +3,7 @@ package etcd
 import (
 	"crypto/tls"
 	"log/slog"
+	"strings"
 
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.opentelemetry.io/otel"
@@ -30,6 +31,7 @@ type options struct {
 	meterProvider  metric.MeterProvider
 	propagators    propagation.TextMapPropagator
 	clientFuncs    []func(*clientv3.Config)
+	metadata       map[string]string
 }
 
 func newOptions(opts []Option) options {
@@ -150,6 +152,27 @@ func WithClientConfig(f func(*clientv3.Config)) Option {
 	return func(o *options) {
 		if f != nil {
 			o.clientFuncs = append(o.clientFuncs, f)
+		}
+	}
+}
+
+// WithMetadata adds gRPC metadata to every call the client makes, reads and
+// watches alike, for example to tell the server who the client is. Keys are
+// lower-cased (gRPC requires it); a pair with an empty value is skipped, so
+// values read from the environment can be passed as they are. Several calls
+// merge, and a later value for the same key wins.
+func WithMetadata(pairs map[string]string) Option {
+	return func(o *options) {
+		for k, v := range pairs {
+			if v == "" {
+				continue
+			}
+
+			if o.metadata == nil {
+				o.metadata = make(map[string]string, len(pairs))
+			}
+
+			o.metadata[strings.ToLower(k)] = v
 		}
 	}
 }
