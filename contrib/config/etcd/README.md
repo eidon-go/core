@@ -65,7 +65,8 @@ remote configuration can be read.
 | `WithMeterProvider(metric.MeterProvider)` | global, at `New` | Metrics of the etcd gRPC calls |
 | `WithPropagators(propagation.TextMapPropagator)` | W3C Trace Context + Baggage until a global propagator is set (also after `New`); an empty `propagation.NewCompositeTextMapPropagator()` switches it off | Trace context injected into the calls |
 | `WithTelemetry(Telemetry)` | — | All three from the `otel` module's `Provider` when it is not global |
-| `WithClientConfig(func(*clientv3.Config))` | — | Last-chance changes to the `clientv3.Config` (message sizes, gRPC dial options, retry backoff). `DialOptions` already holds the OpenTelemetry stats handler: append to it. Keep `DialTimeout` positive with credentials — it is the only bound on the authentication |
+| `WithMetadata(map[string]string)` | none | gRPC metadata added to every call, reads and watches alike, e.g. a client identity the server shows (`x-client-name`, …). Keys are lower-cased, empty values skipped (they do not remove an earlier value), later non-empty values win per key. A pair gRPC would reject (key outside `[0-9a-z-_.]`, a reserved key such as `grpc-*` or `user-agent`, a non-printable value without a `-bin` key, keys that differ only in case) fails `New` with `ErrInvalidMetadata` |
+| `WithClientConfig(func(*clientv3.Config))` | — | Last-chance changes to the `clientv3.Config` (message sizes, gRPC dial options, retry backoff). `DialOptions` already holds the OpenTelemetry stats handler and the `WithMetadata` interceptors: append to it, a replaced slice drops them. Keep `DialTimeout` positive with credentials — it is the only bound on the authentication |
 
 `NewFromClient(*clientv3.Client)` uses a client the application already has (for leases or
 elections). That client stays the caller's: `Close` leaves it open.

@@ -18,6 +18,7 @@ package etcd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -65,6 +66,10 @@ func New(cfg Config, opts ...Option) (*KV, error) {
 	}
 
 	o := newOptions(opts)
+
+	if err := errors.Join(o.metadataErrs...); err != nil {
+		return nil, err
+	}
 
 	if o.tlsConfig != nil {
 		for _, ep := range cfg.Endpoints {
@@ -122,6 +127,10 @@ func clientConfig(cfg Config, o options) clientv3.Config {
 				otelgrpc.WithFilter(notWatchStream),
 			)),
 		},
+	}
+
+	if len(o.metadata) > 0 {
+		ccfg.DialOptions = append(ccfg.DialOptions, metadataInterceptors(o.metadata)...)
 	}
 
 	for _, f := range o.clientFuncs {

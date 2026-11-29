@@ -3,6 +3,8 @@ package etcd_test
 import (
 	"context"
 	"crypto/tls"
+	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -16,6 +18,10 @@ import (
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
+	"google.golang.org/grpc"
+	grpccodes "google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 
 	"github.com/eidon-go/core/contrib/config/etcd"
 )
@@ -208,6 +214,128 @@ func TestNew_BuildsClientConfig(t *testing.T) {
 			tt.check(t, got)
 		})
 	}
+}
+
+// WithMetadata reaches the server on reads (unary) and watches (streams).
+func TestNew_SendsMetadata(t *testing.T) {
+	t.Parallel()
+
+	srv := newMetadataRecorder(t)
+
+	var built clientv3.Config
+
+	kv, err := etcd.New(etcd.Config{Endpoints: []string{srv.addr}},
+		etcd.WithMetadata(map[string]string{"X-Client-Name": "draft", "x-client-pod": ""}),
+		etcd.WithMetadata(map[string]string{"x-client-name": "svc", "x-client-version": "1.2.3"}),
+		etcd.WithMetadata(map[string]string{"x-client-version": ""}), // does not remove 1.2.3
+		etcd.WithClientConfig(func(c *clientv3.Config) { built = *c }),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, kv.Close()) })
+
+	_, err = kv.Get(t.Context(), "/k")
+	require.Error(t, err)
+
+	// A watch opens a stream; drive it with a client built from the same config.
+	cli, err := clientv3.New(built)
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, cli.Close()) })
+
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+
+	_ = cli.Watch(ctx, "/k")
+
+	for _, method := range []string{"/etcdserverpb.KV/Range", "/etcdserverpb.Watch/Watch"} {
+		var md metadata.MD
+
+		require.Eventually(t, func() bool {
+			md = srv.get(method)
+
+			return md != nil
+		}, 5*time.Second, 10*time.Millisecond, method)
+
+		assert.Equal(t, []string{"svc"}, md.Get("x-client-name"), method)
+		assert.Equal(t, []string{"1.2.3"}, md.Get("x-client-version"), method)
+		assert.Empty(t, md.Get("x-client-pod"), "%s: empty values are skipped", method)
+	}
+}
+
+// A pair gRPC would reject on every call fails New instead.
+func TestNew_InvalidMetadata(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name  string
+		pairs map[string]string
+	}{
+		{name: "empty key", pairs: map[string]string{"": "v"}},
+		{name: "illegal key character", pairs: map[string]string{"x client": "v"}},
+		{name: "grpc prefix", pairs: map[string]string{"grpc-timeout": "1S"}},
+		{name: "reserved header", pairs: map[string]string{"User-Agent": "svc"}},
+		{name: "pseudo header", pairs: map[string]string{":authority": "svc"}},
+		{name: "non-printable value", pairs: map[string]string{"x-client-name": "a\nb"}},
+		{name: "non-ASCII value", pairs: map[string]string{"x-client-name": "сервис"}},
+		{name: "keys differ only in case", pairs: map[string]string{"X-A": "1", "x-a": "2"}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			_, err := etcd.New(etcd.Config{Endpoints: []string{"127.0.0.1:2379"}}, etcd.WithMetadata(tt.pairs))
+			require.ErrorIs(t, err, etcd.ErrInvalidMetadata)
+		})
+	}
+
+	// A -bin key carries any bytes: gRPC base64-encodes the value.
+	kv, err := etcd.New(etcd.Config{Endpoints: []string{"127.0.0.1:2379"}},
+		etcd.WithMetadata(map[string]string{"x-token-bin": "\x00\xff"}))
+	require.NoError(t, err)
+	require.NoError(t, kv.Close())
+}
+
+// metadataRecorder is a gRPC server that answers every method with
+// Unimplemented and keeps the incoming metadata of the first call per method.
+type metadataRecorder struct {
+	addr string
+	mu   sync.Mutex
+	md   map[string]metadata.MD
+}
+
+func newMetadataRecorder(t *testing.T) *metadataRecorder {
+	t.Helper()
+
+	lis, err := new(net.ListenConfig).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+
+	r := &metadataRecorder{addr: lis.Addr().String(), md: map[string]metadata.MD{}}
+
+	srv := grpc.NewServer(grpc.UnknownServiceHandler(func(_ any, stream grpc.ServerStream) error {
+		method, _ := grpc.MethodFromServerStream(stream)
+		md, _ := metadata.FromIncomingContext(stream.Context())
+
+		r.mu.Lock()
+		if _, ok := r.md[method]; !ok {
+			r.md[method] = md
+		}
+		r.mu.Unlock()
+
+		return status.Error(grpccodes.Unimplemented, "metadata recorder")
+	}))
+
+	go func() { _ = srv.Serve(lis) }()
+
+	t.Cleanup(srv.Stop)
+
+	return r
+}
+
+func (r *metadataRecorder) get(method string) metadata.MD {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	return r.md[method]
 }
 
 func TestNew_UnreachableGetHonorsContext(t *testing.T) {
