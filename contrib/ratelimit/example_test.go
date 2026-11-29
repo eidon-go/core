@@ -35,7 +35,10 @@ func ExampleLimiter() {
 			return errors.New("wrong password")
 		}
 
-		return limiter.Reset(ctx, "login-failures", email)
+		// Fail open here too: a failed Reset only leaves the old failures counted.
+		_ = limiter.Reset(ctx, "login-failures", email)
+
+		return nil
 	}
 
 	err := signIn(context.Background(), "", false)

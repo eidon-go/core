@@ -404,9 +404,15 @@ func readRule(r *config.Reader) rlmw.Rule {
 
 ```go
 func liveRules(ctx context.Context, cfg *config.Config, prefix string) (func() *rlmw.Rules, error) {
-    var current atomic.Pointer[rlmw.Rules]
+    var (
+        current atomic.Pointer[rlmw.Rules]
+        mu      sync.Mutex // one load at a time: the later one reads the later config
+    )
 
     load := func() error {
+        mu.Lock()
+        defer mu.Unlock()
+
         rules, err := readRules(cfg.Sub(prefix))
         if err != nil {
             return err
@@ -415,18 +421,20 @@ func liveRules(ctx context.Context, cfg *config.Config, prefix string) (func() *
         return nil
     }
 
-    if err := load(); err != nil { // invalid at startup: the service does not start
-        return nil, err
-    }
-
-    // Lives as long as the process, so the unsubscribe func is dropped.
-    cfg.OnChange(prefix, func() { // invalid later: logged, the last valid rules stay
+    // Subscribe before the first load: OnChange does not replay, so a change
+    // published between the two would otherwise be missed.
+    unsubscribe := cfg.OnChange(prefix, func() { // invalid later: logged, the last valid rules stay
         if err := load(); err != nil {
             slog.ErrorContext(ctx, "rate limit rules rejected", slog.Any("error", err))
         }
     })
 
-    return current.Load, nil
+    if err := load(); err != nil { // invalid at startup: the service does not start
+        unsubscribe()
+        return nil, err
+    }
+
+    return current.Load, nil // the subscription lives as long as the process
 }
 ```
 
