@@ -31,7 +31,8 @@ func (tp topicPartition) kgo() map[string][]int32 {
 // run is the state of one Run: a worker per partition, each handling its
 // partition's records in order, independent of the others. The poll loop
 // only dispatches the polled records to them, so a slow partition holds up
-// neither the polls nor the other partitions.
+// neither the polls nor the other partitions' fetching; their handler calls
+// wait only for a Concurrency slot.
 type run struct {
 	c      *Consumer
 	client *kgo.Client
@@ -238,9 +239,9 @@ func (r *run) handleRecord(p *partition, rec *kgo.Record) bool {
 		r.pause(p, rec, res.Err)
 	case consume.Abandoned, consume.Yielded: // the stop (no Deadline: no yield): unmarked, it comes again
 	case consume.Stopped, consume.Requeued: // kafka has no requeue
-		if !p.isFenced() {
+		p.unlessFenced(func() {
 			r.fail(fmt.Errorf("%w: %s[%d] offset %d: %w", ErrStopped, rec.Topic, rec.Partition, rec.Offset, res.Err))
-		}
+		})
 	}
 
 	return false
@@ -351,10 +352,17 @@ func (r *run) stopPartitions(ctx context.Context, parts []*partition, rebalanceT
 // context and then fencing them as stopPartitions describes.
 func (r *run) awaitStopped(ctx context.Context, parts []*partition, rebalanceTimeout time.Duration) {
 	done := make(chan struct{})
+	quit := make(chan struct{})
+
+	defer close(quit) // a handler left behind may never return
 
 	go func() {
 		for _, p := range parts {
-			<-p.done
+			select {
+			case <-p.done:
+			case <-quit:
+				return
+			}
 		}
 
 		close(done)
@@ -447,11 +455,15 @@ func (p *partition) fence() {
 	p.lease.forfeit()
 }
 
-func (p *partition) isFenced() bool {
+// unlessFenced runs fn unless the worker is fenced, holding off the fence
+// meanwhile.
+func (p *partition) unlessFenced(fn func()) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	return p.fenced
+	if !p.fenced {
+		fn()
+	}
 }
 
 // push queues records for the worker and pauses the fetching of the

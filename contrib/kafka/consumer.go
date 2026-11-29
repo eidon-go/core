@@ -34,8 +34,9 @@ var fetchErrorPolicy = retry.Policy{ //nolint:gochecknoglobals,exhaustruct_v5 //
 // is at least once, so handlers must be idempotent.
 //
 // Every assigned partition has its own worker, so a slow partition holds up
-// neither the polls nor the other partitions; ConsumerConfig.Concurrency
-// bounds how many partitions are handled at once.
+// neither the polls nor the other partitions' fetching;
+// ConsumerConfig.Concurrency bounds how many handler calls run at once (with
+// the default 1, a slow handler delays the other partitions' calls).
 //
 // It is a Starter, Runner, Healthchecker and Namer:
 //

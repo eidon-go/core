@@ -758,13 +758,24 @@ func TestConsumer_SlowPartitionDoesNotHoldUpTheOthers(t *testing.T) {
 	produceTo(t, brokers, 0, "slow")
 	produceTo(t, brokers, 1, "f1", "f2", "f3", "f4", "f5")
 
+	// The fast partition starts only once "slow" waits, and "slow" waits
+	// until the fast partition is done: so all of it ran meanwhile.
+	slowWaits := make(chan struct{})
 	fastDone := make(chan struct{})
 	rec := newRecorder()
 	rec.handle = func(ctx context.Context, msg *kafka.Message, _ int) error {
 		switch string(msg.Value) {
 		case "slow":
+			close(slowWaits)
+
 			select {
 			case <-fastDone:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		case "f1":
+			select {
+			case <-slowWaits:
 			case <-ctx.Done():
 				return ctx.Err()
 			}
@@ -854,19 +865,32 @@ func TestConsumer_WaitsBetweenAttemptsHoldNoSlot(t *testing.T) {
 	produceTo(t, brokers, 0, "down")
 	produceTo(t, brokers, 1, "other")
 
+	// "other" is handled only after the first transient failure of "down",
+	// and "down" recovers only after "other": so "other" ran while "down"
+	// waited between its attempts.
+	downFailed := make(chan struct{})
 	otherDone := make(chan struct{})
 	rec := newRecorder()
-	rec.handle = func(_ context.Context, msg *kafka.Message, _ int) error {
+	rec.handle = func(_ context.Context, msg *kafka.Message, call int) error {
 		switch string(msg.Value) {
 		case "down":
+			if call == 1 {
+				close(downFailed)
+			}
+
 			select {
 			case <-otherDone:
 				return nil
 			default:
 				return consume.Transient(errors.New("db down"))
 			}
-		case "other":
-			close(otherDone)
+		case "other": // waits between attempts too, holding no slot meanwhile
+			select {
+			case <-downFailed:
+				close(otherDone)
+			default:
+				return consume.Transient(errors.New("not yet"))
+			}
 		}
 
 		return nil

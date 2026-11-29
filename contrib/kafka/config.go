@@ -92,9 +92,10 @@ type ConsumerConfig struct {
 	// are handed to the workers of their partitions; a partition whose
 	// worker has MaxPollRecords records waiting is not fetched until fewer
 	// than half of them wait. That is a pause threshold, not an exact
-	// limit: a partition holds at most about twice MaxPollRecords records
-	// (the waiting ones, the last poll's and the slice being handled), plus
-	// what franz-go buffers. A resumed partition is fetched with the next fetch request
+	// limit: a partition holds up to about three times MaxPollRecords
+	// records — the slice being handled, the queue just below the threshold
+	// and one more poll on top of it — plus what franz-go buffers. A
+	// resumed partition is fetched with the next fetch request
 	// to its broker, after the one in flight, which waits up to
 	// kgo.FetchMaxWait (5s) when the broker has no new data: lower it via
 	// WithKgoOpts if partitions are paused often. Default:

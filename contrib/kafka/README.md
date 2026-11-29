@@ -136,9 +136,9 @@ run the handler at once (default 1, one handler call at a time: a slow handler t
 other partitions' calls, not their fetching). A slot is held per attempt; the waits between a
 message's attempts (redelivery, transient errors) hold none. A partition whose worker has
 `MaxPollRecords` records waiting is paused and fetched again once fewer than half of them wait
-(backpressure). That is a pause threshold, not an exact limit: a partition holds at most about
-twice `MaxPollRecords` records (the waiting ones, the last poll's and the slice being handled),
-plus what franz-go buffers. franz-go adds a
+(backpressure). That is a pause threshold, not an exact limit: a partition holds up to about three
+times `MaxPollRecords` records — the slice being handled, the queue just below the threshold and
+one more poll on top of it — plus what franz-go buffers. franz-go adds a
 resumed partition to the next fetch request to its broker, after the one in flight, which waits
 up to `kgo.FetchMaxWait` (5s) when there is no new data: lower it with `WithKgoOpts` if
 partitions are paused often. Its ctx carries the message's process span (a
@@ -153,8 +153,8 @@ idempotent.
 **Rebalances.** A rebalance waits only for the partitions it takes away: their workers stop — a
 redelivery or transient wait ends at once, the message in flight finishes — then the handled
 messages are committed. The other partitions' workers go on with the records they hold, but no
-new records are polled until the revoke is done (franz-go's `BlockRebalanceOnPoll`, which keeps
-records of a revoked partition from reaching a worker). So that the member is not kicked out of
+new records are polled until the revoke is done — the wait below plus the commit (franz-go's
+`BlockRebalanceOnPoll`, which keeps records of a revoked partition from reaching a worker). So that the member is not kicked out of
 the group, the wait is bounded by the rebalance timeout (`kgo.RebalanceTimeout`, 60s by default):
 at half of it the handlers' ctx is cancelled; at three quarters a handler that ignores its ctx is
 left behind, and whatever it finishes later is neither committed nor paused; it no longer counts
