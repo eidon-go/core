@@ -740,6 +740,14 @@ func TestConsumer_TransientErrorIsWaitedOut(t *testing.T) {
 	assert.Zero(t, asked.Load(), "a transient error is not the message's fault")
 }
 
+// shortFetchWait is for tests whose one-record polls pause partitions for
+// backpressure all the time: franz-go adds a resumed partition only to the
+// next fetch request, after the in-flight one, which waits up to
+// FetchMaxWait (5s) when the other partitions have no data.
+func shortFetchWait() kafka.Option {
+	return kafka.WithKgoOpts(kgo.FetchMaxWait(50 * time.Millisecond))
+}
+
 // A partition whose handler waits holds up neither the polls nor the other
 // partition: one record per poll, the fast partition is handled to its end
 // while the slow one still waits for it.
@@ -771,7 +779,7 @@ func TestConsumer_SlowPartitionDoesNotHoldUpTheOthers(t *testing.T) {
 	cfg.Concurrency = 2
 	cfg.MaxPollRecords = 1
 
-	_, stop := startConsumer(t, cfg, rec)
+	_, stop := startConsumer(t, cfg, rec, shortFetchWait())
 	rec.waitSeen(t, "slow", "f1", "f2", "f3", "f4", "f5")
 	require.NoError(t, stop())
 
@@ -860,7 +868,7 @@ func TestConsumer_BackpressureKeepsOrder(t *testing.T) {
 	cfg := consumerConfig(brokers)
 	cfg.MaxPollRecords = 1
 
-	_, stop := startConsumer(t, cfg, rec)
+	_, stop := startConsumer(t, cfg, rec, shortFetchWait())
 
 	receive(t, first)
 	close(release)

@@ -12,11 +12,12 @@ import (
 	"github.com/eidon-go/core/consume"
 )
 
-// queuedPolls is how many polled slices of a partition may wait for its
-// worker before the partition stops being fetched (backpressure): the worker
-// resumes the fetching once fewer wait, so that it has the next slice while
-// the fetch is under way.
-const queuedPolls = 2
+// Backpressure: a partition whose worker has MaxPollRecords records waiting
+// is paused, and resumed once fewer than half of them wait, so that the
+// worker still has records to handle while the next fetch is under way
+// (franz-go adds a resumed partition only to the next fetch request, which
+// may follow an in-flight one that waits up to kgo.FetchMaxWait).
+const resumeDivisor = 2
 
 type topicPartition struct {
 	topic     string
@@ -161,12 +162,14 @@ func (r *run) startPartition(key topicPartition) *partition {
 	stop, stopFn := context.WithCancel(r.stop)
 	work, cancelWork := context.WithCancel(r.work)
 
-	p := &partition{ //nolint:exhaustruct_v5 // mu, queue and throttled start empty
+	p := &partition{ //nolint:exhaustruct_v5 // mu, queue, queued and throttled start empty
 		tp:         key,
 		stop:       stop,
 		stopFn:     stopFn,
 		work:       work,
 		cancelWork: cancelWork,
+		pauseAt:    r.c.maxPoll,
+		resumeAt:   max(r.c.maxPoll/resumeDivisor, 1),
 		wake:       make(chan struct{}, 1),
 		done:       make(chan struct{}),
 	}
@@ -363,23 +366,29 @@ type partition struct {
 	work       context.Context //nolint:containedctx // the worker's handler context
 	cancelWork context.CancelFunc
 
+	// pauseAt and resumeAt are the queued records at which the
+	// backpressure pauses the partition's fetching and resumes it (below).
+	pauseAt, resumeAt int
+
 	wake chan struct{}
 	done chan struct{}
 
-	mu    sync.Mutex
-	queue [][]*kgo.Record
+	mu     sync.Mutex
+	queue  [][]*kgo.Record
+	queued int // records in queue
 	// throttled is set while the backpressure pauses the partition's
 	// fetching (a full queue); distinct from a pause by ErrorActionPause.
 	throttled bool
 }
 
 // push queues records for the worker and pauses the fetching of the
-// partition once queuedPolls slices wait.
+// partition once pauseAt records wait.
 func (p *partition) push(client *kgo.Client, records []*kgo.Record) {
 	p.mu.Lock()
 	p.queue = append(p.queue, records)
+	p.queued += len(records)
 
-	if len(p.queue) >= queuedPolls && !p.throttled {
+	if p.queued >= p.pauseAt && !p.throttled {
 		p.throttled = true
 
 		client.PauseFetchPartitions(p.tp.kgo())
@@ -393,7 +402,7 @@ func (p *partition) push(client *kgo.Client, records []*kgo.Record) {
 }
 
 // take returns the next slice, waiting for one, and resumes the fetching of
-// the partition once fewer than queuedPolls slices wait; false once the
+// the partition once fewer than resumeAt records wait; false once the
 // worker is stopped.
 func (p *partition) take(client *kgo.Client) ([]*kgo.Record, bool) {
 	for {
@@ -406,8 +415,9 @@ func (p *partition) take(client *kgo.Client) ([]*kgo.Record, bool) {
 			records := p.queue[0]
 			p.queue[0] = nil
 			p.queue = p.queue[1:]
+			p.queued -= len(records)
 
-			if p.throttled && len(p.queue) < queuedPolls {
+			if p.throttled && p.queued < p.resumeAt {
 				p.throttled = false
 
 				client.ResumeFetchPartitions(p.tp.kgo())
@@ -433,6 +443,7 @@ func (p *partition) drop() {
 	defer p.mu.Unlock()
 
 	p.queue = nil
+	p.queued = 0
 	p.throttled = false
 }
 

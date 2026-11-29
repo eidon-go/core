@@ -90,8 +90,12 @@ type ConsumerConfig struct {
 
 	// MaxPollRecords bounds the records taken per poll. A poll's records
 	// are handed to the workers of their partitions; a partition whose
-	// worker has two polls' records waiting is not fetched until it catches
-	// up, so this also bounds the records held per partition. Default:
+	// worker has MaxPollRecords records waiting is not fetched until fewer
+	// than half of them wait, so this also bounds the records held per
+	// partition. A resumed partition is fetched with the next fetch request
+	// to its broker, after the one in flight, which waits up to
+	// kgo.FetchMaxWait (5s) when the broker has no new data: lower it via
+	// WithKgoOpts if partitions are paused often. Default:
 	// DefaultMaxPollRecords.
 	MaxPollRecords int `json:"maxPollRecords" yaml:"maxPollRecords"`
 

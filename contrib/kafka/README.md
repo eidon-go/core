@@ -64,7 +64,7 @@ return a.Run(ctx)
 | `Group` | consumer group | required (consumer) |
 | `Topics` | topics to consume | required (consumer) |
 | `Offset` | where a partition without a committed offset starts: `OffsetNewest` or `OffsetOldest` | `OffsetNewest` |
-| `MaxPollRecords` | records taken per poll; a partition with two polls' records waiting for its worker is not fetched until it catches up | `DefaultMaxPollRecords` (500) |
+| `MaxPollRecords` | records taken per poll; a partition with this many records waiting for its worker is not fetched until fewer than half wait | `DefaultMaxPollRecords` (500) |
 | `Concurrency` | partitions whose handler runs at once; every partition has its own worker and its records stay in order | `1` |
 
 TLS goes through `WithTLSConfig`; SASL, compression, partitioners, timeouts and every other
@@ -132,9 +132,12 @@ A `Handler` gets `*Message` (`Topic`, `Partition`, `Offset`, `Key`, `Value`, `He
 `Timestamp`), in partition order. Every assigned partition has its own worker goroutine: the poll
 loop only hands each partition's records to its worker, so a slow partition (a database under
 load) holds up neither the polls nor the other partitions. `Concurrency` bounds how many workers
-run the handler at once (default 1, one message at a time). A partition whose worker has two
-polls' records waiting is paused and fetched again once the worker catches up (backpressure), so
-the memory per partition stays bounded by `MaxPollRecords`. Its ctx carries the message's process span (a
+run the handler at once (default 1, one message at a time). A partition whose worker has
+`MaxPollRecords` records waiting is paused and fetched again once fewer than half of them wait
+(backpressure), so the memory per partition stays bounded by `MaxPollRecords`. franz-go adds a
+resumed partition to the next fetch request to its broker, after the one in flight, which waits
+up to `kgo.FetchMaxWait` (5s) when there is no new data: lower it with `WithKgoOpts` if
+partitions are paused often. Its ctx carries the message's process span (a
 child of the publisher's trace), the publisher's baggage and the values of `Run`'s ctx. A panic in the handler is recovered and treated as an error.
 
 **Commits.** A message is committed once it, and every earlier message of its partition, is
