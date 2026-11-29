@@ -33,6 +33,10 @@ var fetchErrorPolicy = retry.Policy{ //nolint:gochecknoglobals,exhaustruct_v5 //
 // one at a time in partition order, and commits what was handled: delivery
 // is at least once, so handlers must be idempotent.
 //
+// Every assigned partition has its own worker, so a slow partition holds up
+// neither the polls nor the other partitions; ConsumerConfig.Concurrency
+// bounds how many partitions are handled at once.
+//
 // It is a Starter, Runner, Healthchecker and Namer:
 //
 //   - Start creates the franz-go client — the member joins the group — and
@@ -61,14 +65,10 @@ type Consumer struct {
 	// concurrency is how many partitions are handled at once (at least 1).
 	concurrency int
 
-	// budget belongs to the loop's goroutine: the time one poll's records
-	// may take.
-	budget time.Duration
-
-	// resume holds, per partition, the record a yield cut off and its last
-	// attempt.
-	resumeMu sync.Mutex
-	resume   map[topicPartition]resumePoint
+	// run is the state of the running loop, nil when none runs; onRevoked
+	// stops its revoked partitions.
+	runMu sync.Mutex
+	run   *run
 
 	// paused holds the partitions an ErrorActionPause paused, until Resume.
 	pausedMu sync.Mutex
@@ -110,7 +110,7 @@ func NewConsumer(cfg ConsumerConfig, handler Handler, onError ErrorHandler, opts
 	o := newOptions(opts)
 	tracer := o.tracer(cfg.ClientID, cfg.Group)
 
-	c := &Consumer{ //nolint:exhaustruct_v5 // proc, lazy, worker and releaser are set below
+	c := &Consumer{ //nolint:exhaustruct_v5 // proc, lazy, worker and releaser are set below; run and paused start empty
 		cfg:         cfg,
 		name:        o.name,
 		logger:      o.logger,
@@ -118,7 +118,6 @@ func NewConsumer(cfg ConsumerConfig, handler Handler, onError ErrorHandler, opts
 		tracer:      tracer,
 		maxPoll:     maxPoll,
 		concurrency: max(cfg.Concurrency, 1),
-		resume:      map[topicPartition]resumePoint{},
 	}
 	c.proc = newProcessor(handler, onError, &o, c.observe)
 
@@ -128,10 +127,12 @@ func NewConsumer(cfg ConsumerConfig, handler Handler, onError ErrorHandler, opts
 		kgo.ConsumeResetOffset(offset),
 		// Commit only what was handled, every few seconds and on revoke.
 		kgo.AutoCommitMarks(),
-		// Rebalances wait for the polled records to be handled, so that no
-		// offset is committed for a partition this member no longer owns.
+		// Rebalances wait while the loop dispatches a poll, so that no
+		// record of a revoked partition reaches a worker; the revoke then
+		// waits only for the workers of the revoked partitions.
 		kgo.BlockRebalanceOnPoll(),
 		kgo.OnPartitionsRevoked(c.onRevoked),
+		kgo.OnPartitionsLost(c.onLost),
 	)
 	// A loop cut off by Shutdown's deadline may still hold a poll: the
 	// rebalance is allowed so that leaving the group does not wait for it.
@@ -221,20 +222,70 @@ func (c *Consumer) Resume() {
 	}
 }
 
-// onRevoked commits the handled messages of the partitions being revoked
-// (and of the others: commits are per group member) before another member
-// takes them over, and resumes the revoked ones an ErrorActionPause paused:
-// kgo keeps a pause across rebalances, so a partition assigned back later
-// would stay paused, and Healthcheck would report partitions this member no
-// longer owns. kgo calls it for lost partitions too (no OnPartitionsLost).
+// onRevoked stops the workers of the partitions being revoked — their
+// messages in flight finish, the other partitions go on — then commits the
+// handled messages (of the other partitions too: commits are per group
+// member) before another member takes them over, and resumes the revoked
+// ones an ErrorActionPause paused: kgo keeps a pause across rebalances, so a
+// partition assigned back later would stay paused, and Healthcheck would
+// report partitions this member no longer owns.
 func (c *Consumer) onRevoked(ctx context.Context, client *kgo.Client, revoked map[string][]int32) {
+	c.stopPartitions(ctx, client, revoked)
+
 	if err := client.CommitMarkedOffsets(ctx); err != nil {
 		c.logger.WarnContext(ctx, "kafka commit on revoke failed", slog.Any("error", err))
 	}
 
-	if resume := c.unpause(revoked); len(resume) > 0 {
+	c.resumePaused(client, revoked)
+}
+
+// onLost handles partitions lost to a fatal group error (the member was
+// kicked out of the group, its session expired): like onRevoked, without
+// the commit — another member may own them already. kgo's default does
+// nothing, so the workers of the lost partitions would go on.
+func (c *Consumer) onLost(ctx context.Context, client *kgo.Client, lost map[string][]int32) {
+	c.stopPartitions(ctx, client, lost)
+	c.resumePaused(client, lost)
+}
+
+// stopPartitions stops the workers of partitions, if a loop runs.
+func (c *Consumer) stopPartitions(ctx context.Context, client *kgo.Client, partitions map[string][]int32) {
+	if r := c.currentRun(); r != nil {
+		r.revoke(ctx, partitions, revokeBudget(client))
+	}
+}
+
+// resumePaused resumes the partitions among partitions that an
+// ErrorActionPause paused.
+func (c *Consumer) resumePaused(client *kgo.Client, partitions map[string][]int32) {
+	if resume := c.unpause(partitions); len(resume) > 0 {
 		client.ResumeFetchPartitions(resume)
 	}
+}
+
+func (c *Consumer) currentRun() *run {
+	c.runMu.Lock()
+	defer c.runMu.Unlock()
+
+	return c.run
+}
+
+func (c *Consumer) setRun(r *run) {
+	c.runMu.Lock()
+	c.run = r
+	c.runMu.Unlock()
+}
+
+// addPaused records a partition an ErrorActionPause paused.
+func (c *Consumer) addPaused(key topicPartition) {
+	c.pausedMu.Lock()
+	defer c.pausedMu.Unlock()
+
+	if c.paused == nil {
+		c.paused = map[string][]int32{}
+	}
+
+	c.paused[key.topic] = append(c.paused[key.topic], key.partition)
 }
 
 // unpause removes the partitions of revoked from the paused ones and returns
@@ -270,48 +321,57 @@ func (c *Consumer) unpause(revoked map[string][]int32) map[string][]int32 {
 	return resume
 }
 
-// loop is the worker's loop: it polls with stop and handles with work.
+// loop is the worker's loop: it polls with stop and dispatches the records
+// to the partitions' workers (see run), which handle them with work. It ends
+// with the stop or the first error of a worker; then every worker finishes
+// its message in flight and the handled messages are committed.
 func (c *Consumer) loop(stop, work context.Context) error {
 	client := c.lazy.get()
-	c.budget = pollBudget(client)
+	stop, cancel := context.WithCancel(stop)
+	r := newRun(stop, work, cancel, c, client)
+	c.setRun(r)
+
 	errStreak := 0
 
 	for {
-		fetches := client.PollRecords(stop, c.maxPoll)
-		deadline := time.Now().Add(c.budget)
+		pollCtx, endPoll := r.pollContext(stop)
+		fetches := client.PollRecords(pollCtx, c.maxPoll)
+		woken := pollCtx.Err() != nil && stop.Err() == nil
+
+		endPoll()
 
 		if fetches.IsClientClosed() {
 			client.AllowRebalance()
 
-			return nil
+			return c.endRun(r, false)
 		}
 
 		if stop.Err() != nil {
 			// Records polled together with the stop are not handled and not
 			// committed: they come again after a restart from the committed
 			// offset (or, with no commit yet, from the Offset of the config —
-			// with OffsetNewest they are not read again).
+			// with OffsetNewest they are not read again). The same holds for
+			// the records dispatched to a worker and not handled yet.
 			client.AllowRebalance()
-			c.commit(work, client)
 
-			return nil //nolint:nilerr // the stop is not an error
+			return c.endRun(r, true)
 		}
 
 		if err := fatalFetchError(fetches); err != nil {
 			client.AllowRebalance()
-			c.commit(work, client)
+			r.fail(err)
 
-			return err
+			return c.endRun(r, true)
 		}
 
-		if c.logFetchErrors(stop, fetches) && fetches.NumRecords() == 0 {
+		// A poll a worker's pause woke ends with the context's error only:
+		// the dispatch applies the rewind.
+		if !woken && c.logFetchErrors(stop, fetches) && fetches.NumRecords() == 0 {
 			client.AllowRebalance()
 
 			errStreak++
 			if !sleep(stop, fetchErrorPolicy.Delay(errStreak)) {
-				c.commit(work, client)
-
-				return nil
+				return c.endRun(r, true)
 			}
 
 			continue
@@ -319,16 +379,23 @@ func (c *Consumer) loop(stop, work context.Context) error {
 
 		errStreak = 0
 
-		err := c.handleFetches(stop, work, client, fetches, deadline)
-
+		r.dispatch(fetches)
 		client.AllowRebalance()
-
-		if err != nil || stop.Err() != nil {
-			c.commit(work, client)
-
-			return err
-		}
 	}
+}
+
+// endRun stops every worker, waiting for their messages in flight, commits
+// the handled messages unless the client is closed, and returns the run's
+// first error: nil for a stop.
+func (c *Consumer) endRun(r *run, commit bool) error {
+	r.stopAll()
+	c.setRun(nil)
+
+	if commit {
+		c.commit(r.work, r.client)
+	}
+
+	return r.failed()
 }
 
 // logFetchErrors logs the errors of a poll and reports whether there were
@@ -369,207 +436,17 @@ func fatalFetchError(fetches kgo.Fetches) error {
 // defaultRebalanceTimeout is franz-go's kgo.RebalanceTimeout.
 const defaultRebalanceTimeout = time.Minute
 
-// pollBudget is the time the records of one poll may take: three quarters
-// of the group's rebalance timeout, since a rebalance waits for them
-// (BlockRebalanceOnPoll) and a member that does not rejoin within the
-// timeout is kicked out of the group.
-func pollBudget(client *kgo.Client) time.Duration {
+// revokeBudget is the time a revoke waits for the messages in flight of the
+// revoked partitions before it cancels their handlers' context: three
+// quarters of the group's rebalance timeout, since a member that does not
+// rejoin within the timeout is kicked out of the group.
+func revokeBudget(client *kgo.Client) time.Duration {
 	timeout, _ := client.OptValue(kgo.RebalanceTimeout).(time.Duration)
 	if timeout <= 0 {
 		timeout = defaultRebalanceTimeout
 	}
 
 	return timeout * 3 / 4 //nolint:mnd // three quarters
-}
-
-// errYield ends the handling of a poll early: its budget ran out.
-var errYield = errors.New("kafka: poll budget exhausted")
-
-type topicPartition struct {
-	topic     string
-	partition int32
-}
-
-// resumePoint is the record of a partition whose retries a yield cut off,
-// and its last attempt: when the record comes again its attempts go on
-// from there instead of starting over.
-type resumePoint struct {
-	offset  int64
-	attempt int
-}
-
-// handleFetches handles the polled records partition by partition, up to
-// Concurrency partitions at once, each in order (see handlePartition). The
-// first error stops the partitions still running and is returned once they
-// have all returned.
-func (c *Consumer) handleFetches(
-	stop, work context.Context, client *kgo.Client, fetches kgo.Fetches, deadline time.Time,
-) error {
-	stop, cancel := context.WithCancel(stop)
-	defer cancel()
-
-	var (
-		wg    sync.WaitGroup
-		once  sync.Once
-		first error
-	)
-
-	slots := make(chan struct{}, c.concurrency)
-
-	fetches.EachPartition(func(p kgo.FetchTopicPartition) {
-		if len(p.Records) == 0 {
-			return
-		}
-
-		slots <- struct{}{}
-
-		wg.Go(func() {
-			defer func() { <-slots }()
-
-			if err := c.handlePartition(stop, work, client, p.Records, deadline); err != nil {
-				once.Do(func() {
-					first = err
-
-					cancel()
-				})
-			}
-		})
-	})
-
-	wg.Wait()
-
-	return first
-}
-
-// handlePartition handles the polled records of one partition in order until
-// one stops the consumer or pauses the partition, the stop begins, or the
-// poll's budget runs out; then the records not handled are fetched again
-// (see yield).
-func (c *Consumer) handlePartition(
-	stop, work context.Context, client *kgo.Client, records []*kgo.Record, deadline time.Time,
-) error {
-	for _, r := range records {
-		switch {
-		case stop.Err() != nil:
-			return nil //nolint:nilerr // the stop is not an error
-		case c.isPaused(r.Topic, r.Partition):
-			return nil // fetched again from its paused record
-		}
-
-		err := errYield
-		if time.Now().Before(deadline) {
-			err = c.handleRecord(stop, work, client, r, deadline)
-		}
-
-		if errors.Is(err, errYield) {
-			c.yield(work, client, r)
-
-			return nil
-		}
-
-		if err != nil {
-			return err
-		}
-	}
-
-	return nil
-}
-
-// yield rewinds r's partition to r, its first record not handled, so that
-// the next polls fetch it again, after the rebalance waiting for this poll
-// has run. Nothing past it is marked, so no commit skips it.
-func (c *Consumer) yield(ctx context.Context, client *kgo.Client, r *kgo.Record) {
-	client.SetOffsets(map[string]map[int32]kgo.EpochOffset{
-		r.Topic: {r.Partition: {Epoch: r.LeaderEpoch, Offset: r.Offset}},
-	})
-
-	c.logger.WarnContext(ctx, "kafka poll ran out of its budget, the rest is fetched again",
-		slog.Duration("budget", c.budget), slog.String("topic", r.Topic),
-		slog.Int("partition", int(r.Partition)), slog.Int64("offset", r.Offset))
-}
-
-// handleRecord handles one record, with the attempts the ErrorHandler and
-// the redelivery policy allow (see consume.Processor), and marks it for
-// commit once it is handled or skipped. A stop during a wait leaves it
-// unmarked; a wait past the poll's deadline returns errYield, and the
-// attempts go on when the record comes again.
-func (c *Consumer) handleRecord(
-	stop, work context.Context, client *kgo.Client, r *kgo.Record, deadline time.Time,
-) error {
-	res := c.proc.Process(stop, work, record{r: r, msg: messageFromRecord(r)}, consume.Delivery{
-		Attrs: []slog.Attr{
-			slog.String("topic", r.Topic), slog.Int("partition", int(r.Partition)), slog.Int64("offset", r.Offset),
-		},
-		Attempts: c.resumeAttempt(r),
-		Deadline: deadline,
-	})
-
-	switch res.Outcome {
-	case consume.Handled, consume.Rejected:
-		client.MarkCommitRecords(r)
-	case consume.Yielded:
-		c.resumeMu.Lock()
-		c.resume[topicPartition{topic: r.Topic, partition: r.Partition}] = resumePoint{
-			offset: r.Offset, attempt: res.Attempts,
-		}
-		c.resumeMu.Unlock()
-
-		return errYield
-	case consume.Paused:
-		c.pause(work, client, r, res.Err)
-	case consume.Abandoned: // the stop: unmarked, it comes again after the restart
-	case consume.Stopped, consume.Requeued: // kafka has no requeue
-		return fmt.Errorf("%w: %s[%d] offset %d: %w", ErrStopped, r.Topic, r.Partition, r.Offset, res.Err)
-	}
-
-	return nil
-}
-
-// pause pauses the fetching of r's partition and rewinds it to r, so that
-// Resume fetches it again from r; the records of the partition already
-// polled are skipped (handleFetches) and not rewound past r (yield).
-func (c *Consumer) pause(ctx context.Context, client *kgo.Client, r *kgo.Record, cause error) {
-	client.SetOffsets(map[string]map[int32]kgo.EpochOffset{
-		r.Topic: {r.Partition: {Epoch: r.LeaderEpoch, Offset: r.Offset}},
-	})
-	client.PauseFetchPartitions(map[string][]int32{r.Topic: {r.Partition}})
-
-	c.pausedMu.Lock()
-	if c.paused == nil {
-		c.paused = map[string][]int32{}
-	}
-
-	c.paused[r.Topic] = append(c.paused[r.Topic], r.Partition)
-	c.pausedMu.Unlock()
-
-	c.logger.ErrorContext(ctx, "kafka partition paused, waiting for Resume",
-		slog.String("topic", r.Topic), slog.Int("partition", int(r.Partition)),
-		slog.Int64("offset", r.Offset), slog.Any("error", cause))
-}
-
-func (c *Consumer) isPaused(topic string, partition int32) bool {
-	c.pausedMu.Lock()
-	defer c.pausedMu.Unlock()
-
-	return slices.Contains(c.paused[topic], partition)
-}
-
-// resumeAttempt returns the attempts r already had before a yield cut them
-// off, 0 for none. A resume point of r's partition is used up either way: a
-// record at another offset means r's partition moved on.
-func (c *Consumer) resumeAttempt(r *kgo.Record) int {
-	key := topicPartition{topic: r.Topic, partition: r.Partition}
-
-	c.resumeMu.Lock()
-	p, ok := c.resume[key]
-	delete(c.resume, key)
-	c.resumeMu.Unlock()
-
-	if !ok || p.offset != r.Offset {
-		return 0
-	}
-
-	return p.attempt
 }
 
 // observe runs one attempt in the record's process span.

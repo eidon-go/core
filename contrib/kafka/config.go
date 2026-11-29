@@ -88,16 +88,19 @@ type ConsumerConfig struct {
 	// OffsetNewest (default, also "") or OffsetOldest, case-insensitive.
 	Offset Offset `json:"offset" yaml:"offset"`
 
-	// MaxPollRecords bounds the records taken per poll. Rebalances wait
-	// while a poll's records are handled (retries included), so keep the
-	// batch small enough to be handled well within the group's rebalance
-	// timeout (franz-go default 60s). Default: DefaultMaxPollRecords.
+	// MaxPollRecords bounds the records taken per poll. A poll's records
+	// are handed to the workers of their partitions; a partition whose
+	// worker has two polls' records waiting is not fetched until it catches
+	// up, so this also bounds the records held per partition. Default:
+	// DefaultMaxPollRecords.
 	MaxPollRecords int `json:"maxPollRecords" yaml:"maxPollRecords"`
 
-	// Concurrency is how many partitions of a poll are handled at once, one
-	// goroutine each; the records of a partition are always handled in
-	// order. A slow partition then no longer holds up the others. Default
-	// (0): 1, one partition after another.
+	// Concurrency is how many partitions are handled at once. Every
+	// assigned partition has its own worker, which handles its records in
+	// order and independent of the other partitions, so a slow partition
+	// holds up neither the polls nor the others; Concurrency bounds how
+	// many workers run the handler at the same time (a message's retries
+	// included). Default (0): 1, one message at a time.
 	Concurrency int `json:"concurrency" yaml:"concurrency"`
 }
 

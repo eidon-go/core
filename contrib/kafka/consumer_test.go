@@ -3,7 +3,11 @@ package kafka_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
+	"runtime"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -11,7 +15,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"github.com/twmb/franz-go/pkg/kfake"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"go.opentelemetry.io/otel/baggage"
 	"go.opentelemetry.io/otel/metric"
@@ -473,21 +476,9 @@ func TestConsumer_RevokeResumesPausedPartitions(t *testing.T) {
 func TestConsumer_ConcurrentPartitions(t *testing.T) {
 	t.Parallel()
 
-	cluster, err := kfake.NewCluster(kfake.NumBrokers(1), kfake.SeedTopics(2, testTopic))
-	require.NoError(t, err)
-	t.Cleanup(cluster.Close)
-
-	brokers := cluster.ListenAddrs()
-
-	client, err := kgo.NewClient(kgo.SeedBrokers(brokers...), kgo.RecordPartitioner(kgo.ManualPartitioner()))
-	require.NoError(t, err)
-
-	for partition, value := range []string{"slow", "fast"} {
-		rec := &kgo.Record{Topic: testTopic, Partition: int32(partition), Value: []byte(value)}
-		require.NoError(t, client.ProduceSync(t.Context(), rec).FirstErr())
-	}
-
-	client.Close()
+	brokers := newPartitionedCluster(t, 2)
+	produceTo(t, brokers, 0, "slow")
+	produceTo(t, brokers, 1, "fast")
 
 	fastDone := make(chan struct{})
 	handled := make(chan string, 2)
@@ -712,89 +703,6 @@ func (telemetry) MeterProvider() metric.MeterProvider { return noop.NewMeterProv
 
 func (telemetry) Propagators() propagation.TextMapPropagator { return propagation.TraceContext{} }
 
-// budgetOptions shrink the rebalance timeout, so that a poll's budget (three
-// quarters of it) is 300ms.
-func budgetOptions(extra ...kafka.Option) []kafka.Option {
-	return testOptions(append([]kafka.Option{
-		kafka.WithKgoOpts(kgo.RebalanceTimeout(400 * time.Millisecond)),
-	}, extra...)...)
-}
-
-// Records that would hold a rebalance past the poll's budget are fetched
-// again instead: each is handled once, in order, and the commit never skips
-// one.
-func TestConsumer_PollBudgetYields(t *testing.T) {
-	t.Parallel()
-
-	brokers := newCluster(t, testTopic)
-	produce(t, brokers, testTopic, "a", "b", "c", "d", "e", "f")
-
-	rec := newRecorder()
-	rec.handle = func(ctx context.Context, _ *kafka.Message, _ int) error {
-		// A slow handler is the point; the stop does not cut it short.
-		select {
-		case <-time.After(120 * time.Millisecond):
-		case <-ctx.Done():
-		}
-
-		return nil
-	}
-
-	logs := &logRecorder{}
-	c, err := kafka.NewConsumer(consumerConfig(brokers), rec, kafka.StopOnFailure,
-		budgetOptions(kafka.WithLogger(slog.New(logs)))...)
-	require.NoError(t, err)
-	shutdownOnCleanup(t, c)
-	require.NoError(t, c.Start(t.Context()))
-
-	ctx, cancel := context.WithCancel(t.Context())
-	done := make(chan error, 1)
-
-	go func() { done <- c.Run(ctx) }()
-
-	rec.waitSeen(t, "a", "b", "c", "d", "e", "f")
-	cancel()
-	require.NoError(t, receive(t, done))
-	require.NoError(t, c.Shutdown(t.Context()))
-	assert.Equal(t, []string{"a", "b", "c", "d", "e", "f"}, rec.values(), "each once, in order")
-	assert.Positive(t, logs.count("kafka poll ran out of its budget, the rest is fetched again"),
-		"six records of 120ms do not fit one 300ms budget")
-
-	produce(t, brokers, testTopic, "next")
-
-	next := newRecorder()
-	_, stop := startConsumer(t, consumerConfig(brokers), next)
-	next.waitSeen(t, "next")
-	require.NoError(t, stop())
-	assert.Equal(t, []string{"next"}, next.values(), "all six were committed")
-}
-
-// A redelivery delay past the poll's budget yields; when the record comes
-// again its attempts go on instead of starting over, so MaxAttempts still
-// bounds them.
-func TestConsumer_PollBudgetKeepsAttempts(t *testing.T) {
-	t.Parallel()
-
-	brokers := newCluster(t, testTopic)
-	produce(t, brokers, testTopic, "bad")
-
-	errDown := errors.New("down")
-	rec := newRecorder()
-	rec.handle = func(context.Context, *kafka.Message, int) error { return errDown }
-
-	c, err := kafka.NewConsumer(consumerConfig(brokers), rec, kafka.StopOnFailure, budgetOptions(
-		kafka.WithRedeliveryPolicy(retry.Policy{MaxAttempts: 2, InitialDelay: time.Second}),
-	)...)
-	require.NoError(t, err)
-	shutdownOnCleanup(t, c)
-	require.NoError(t, c.Start(t.Context()))
-
-	err = runToEnd(t, c)
-	require.ErrorIs(t, err, kafka.ErrStopped)
-	require.ErrorIs(t, err, kafka.ErrRetriesExhausted)
-	assert.Equal(t, 2, rec.callsOf("bad"), "the second attempt came after the yield")
-}
-
 // countingOnError skips and counts the messages it is asked about.
 func countingOnError(asked *atomic.Int32) kafka.ErrorHandler {
 	return func(context.Context, *kafka.Message, error) kafka.ErrorAction {
@@ -832,36 +740,206 @@ func TestConsumer_TransientErrorIsWaitedOut(t *testing.T) {
 	assert.Zero(t, asked.Load(), "a transient error is not the message's fault")
 }
 
-// A transient wait past the poll's budget yields to a rebalance like a
-// redelivery delay does; the record is handled once the dependency is back.
-func TestConsumer_TransientWaitYields(t *testing.T) {
+// A partition whose handler waits holds up neither the polls nor the other
+// partition: one record per poll, the fast partition is handled to its end
+// while the slow one still waits for it.
+func TestConsumer_SlowPartitionDoesNotHoldUpTheOthers(t *testing.T) {
 	t.Parallel()
 
-	brokers := newCluster(t, testTopic)
-	produce(t, brokers, testTopic, "a")
+	brokers := newPartitionedCluster(t, 2)
+	produceTo(t, brokers, 0, "slow")
+	produceTo(t, brokers, 1, "f1", "f2", "f3", "f4", "f5")
 
+	fastDone := make(chan struct{})
 	rec := newRecorder()
-	rec.handle = func(_ context.Context, _ *kafka.Message, call int) error {
-		if call <= 2 {
-			return consume.Transient(errors.New("db down"))
+	rec.handle = func(ctx context.Context, msg *kafka.Message, _ int) error {
+		switch string(msg.Value) {
+		case "slow":
+			select {
+			case <-fastDone:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		case "f5":
+			close(fastDone)
 		}
 
 		return nil
 	}
 
-	var asked atomic.Int32
+	cfg := consumerConfig(brokers)
+	cfg.Concurrency = 2
+	cfg.MaxPollRecords = 1
 
-	logs := &logRecorder{}
-	_, stop := startConsumerOnError(t, consumerConfig(brokers), rec, countingOnError(&asked),
-		kafka.WithKgoOpts(kgo.RebalanceTimeout(400*time.Millisecond)),
-		kafka.WithLogger(slog.New(logs)),
-		kafka.WithTransientPolicy(retry.Policy{MaxAttempts: retry.Forever, InitialDelay: time.Second}))
-	rec.waitSeen(t, "a")
+	_, stop := startConsumer(t, cfg, rec)
+	rec.waitSeen(t, "slow", "f1", "f2", "f3", "f4", "f5")
 	require.NoError(t, stop())
 
-	assert.Equal(t, 3, rec.callsOf("a"))
-	assert.Zero(t, asked.Load())
-	assert.Positive(t, logs.count("kafka poll ran out of its budget, the rest is fetched again"))
+	values := rec.values()
+	assert.Equal(t, "slow", values[len(values)-1], "the fast partition went on meanwhile")
+	assert.Equal(t, []string{"f1", "f2", "f3", "f4", "f5"}, values[:5], "in partition order")
+}
+
+// Concurrency bounds the partitions handled at once, while each keeps its
+// order.
+func TestConsumer_ConcurrencyBoundsThePartitions(t *testing.T) {
+	t.Parallel()
+
+	brokers := newPartitionedCluster(t, 3)
+	for p := range int32(3) {
+		produceTo(t, brokers, p, fmt.Sprintf("p%d-1", p), fmt.Sprintf("p%d-2", p), fmt.Sprintf("p%d-3", p))
+	}
+
+	var running, most atomic.Int32
+
+	rec := newRecorder()
+	rec.handle = func(context.Context, *kafka.Message, int) error {
+		n := running.Add(1)
+		defer running.Add(-1)
+
+		for {
+			m := most.Load()
+			if n <= m || most.CompareAndSwap(m, n) {
+				break
+			}
+		}
+
+		runtime.Gosched()
+
+		return nil
+	}
+
+	cfg := consumerConfig(brokers)
+	cfg.Concurrency = 1
+
+	_, stop := startConsumer(t, cfg, rec)
+	rec.waitSeen(t, "p0-1", "p0-2", "p0-3", "p1-1", "p1-2", "p1-3", "p2-1", "p2-2", "p2-3")
+	require.NoError(t, stop())
+
+	assert.Equal(t, int32(1), most.Load(), "one partition at a time")
+
+	for p := range 3 {
+		var got []string
+
+		for _, v := range rec.values() {
+			if strings.HasPrefix(v, fmt.Sprintf("p%d-", p)) {
+				got = append(got, v)
+			}
+		}
+
+		assert.Equal(t, []string{fmt.Sprintf("p%d-1", p), fmt.Sprintf("p%d-2", p), fmt.Sprintf("p%d-3", p)}, got)
+	}
+}
+
+// Polls that outrun the handler pause the partition's fetching until its
+// worker catches up: every record is handled once, in order, and committed.
+func TestConsumer_BackpressureKeepsOrder(t *testing.T) {
+	t.Parallel()
+
+	brokers := newCluster(t, testTopic)
+
+	values := make([]string, 30)
+	for i := range values {
+		values[i] = strconv.Itoa(i)
+	}
+
+	produce(t, brokers, testTopic, values...)
+
+	first := make(chan struct{})
+	release := make(chan struct{})
+	rec := newRecorder()
+	rec.handle = func(_ context.Context, msg *kafka.Message, _ int) error {
+		if string(msg.Value) == "0" {
+			close(first)
+			<-release // the polls go on and fill the queue meanwhile
+		}
+
+		return nil
+	}
+
+	cfg := consumerConfig(brokers)
+	cfg.MaxPollRecords = 1
+
+	_, stop := startConsumer(t, cfg, rec)
+
+	receive(t, first)
+	close(release)
+	rec.waitSeen(t, values...)
+	require.NoError(t, stop())
+	assert.Equal(t, values, rec.values(), "each once, in order")
+
+	produce(t, brokers, testTopic, "next")
+
+	next := newRecorder()
+	_, stopNext := startConsumer(t, consumerConfig(brokers), next)
+	next.waitSeen(t, "next")
+	require.NoError(t, stopNext())
+	assert.Equal(t, []string{"next"}, next.values(), "all were committed")
+}
+
+// When a member loses its partition, it waits for the message in flight
+// only within a budget (three quarters of the rebalance timeout): then the
+// handler's context is cancelled, the message stays uncommitted and is
+// handled again by the partition's next owner. A second member joining with
+// an eager balancer revokes the partition; with a heartbeat slower than the
+// rebalance timeout the first member is kicked out instead and loses it.
+func TestConsumer_PartitionLeavesCancelTheHandlerPastTheBudget(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		opts []kgo.Opt
+	}{
+		{
+			name: "revoked",
+			opts: []kgo.Opt{kgo.RebalanceTimeout(4 * time.Second), kgo.HeartbeatInterval(100 * time.Millisecond)},
+		},
+		{
+			name: "lost",
+			opts: []kgo.Opt{kgo.RebalanceTimeout(400 * time.Millisecond), kgo.HeartbeatInterval(3 * time.Second)},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			brokers := newCluster(t, testTopic)
+			produce(t, brokers, testTopic, "a")
+
+			entered := make(chan struct{})
+			cancelled := make(chan struct{})
+			rec := newRecorder()
+			rec.handle = func(ctx context.Context, _ *kafka.Message, call int) error {
+				if call == 1 {
+					close(entered)
+					<-ctx.Done() // a handler that only the cancel ends
+					close(cancelled)
+
+					return ctx.Err()
+				}
+
+				return nil
+			}
+
+			opts := []kafka.Option{kafka.WithKgoOpts(append(tt.opts, kgo.Balancers(kgo.RangeBalancer()))...)}
+			logs := &logRecorder{}
+
+			_, stopFirst := startConsumer(t, consumerConfig(brokers), rec,
+				append(opts, kafka.WithLogger(slog.New(logs)))...)
+			receive(t, entered)
+
+			_, stopSecond := startConsumer(t, consumerConfig(brokers), rec, opts...)
+
+			receive(t, cancelled)
+			rec.waitSeen(t, "a")
+			require.NoError(t, stopSecond())
+			require.NoError(t, stopFirst())
+
+			assert.Equal(t, 2, rec.callsOf("a"), "handled again by the next owner")
+			assert.Positive(t, logs.count("kafka revoke ran out of its budget, cancelling the handlers"))
+		})
+	}
 }
 
 // logRecorder is a slog.Handler that keeps the messages logged.
