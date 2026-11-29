@@ -28,6 +28,17 @@ func TestLimitValidate(t *testing.T) {
 			want:  []string{"burst -1"},
 		},
 		{name: "one per microsecond", limit: ratelimit.PerSecond(1_000_000)},
+		{name: "a yearly limit", limit: ratelimit.Limit{Rate: 12, Period: 365 * 24 * time.Hour, Burst: 12}},
+		{
+			name:  "a burst held longer than MaxSpan",
+			limit: ratelimit.Limit{Rate: 1, Period: time.Hour, Burst: 3_000_000_000},
+			want:  []string{"holds a subject longer than"},
+		},
+		{
+			name:  "a period longer than MaxSpan",
+			limit: ratelimit.Limit{Rate: 1, Period: 1<<63 - 1, Burst: 1},
+			want:  []string{"holds a subject longer than"},
+		},
 		{
 			name:  "interval below a microsecond",
 			limit: ratelimit.PerSecond(1_000_001),

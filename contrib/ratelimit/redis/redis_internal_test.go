@@ -1,6 +1,8 @@
 package redis
 
 import (
+	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -83,6 +85,60 @@ func TestLimiterValidatesBeforeTheStore(t *testing.T) {
 
 	require.ErrorIs(t, limiter.Reset(ctx, "", "a@example.com"), ratelimit.ErrInvalidKey)
 }
+
+func TestResentScriptCountsOnce(t *testing.T) {
+	t.Parallel()
+
+	srv := miniredis.RunT(t)
+	srv.SetTime(time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC))
+
+	client := goredis.NewClient(&goredis.Options{Addr: srv.Addr()})
+
+	t.Cleanup(func() { _ = client.Close() })
+
+	// PerHour(1): interval and burst of one hour, in µs.
+	args := []any{int64(time.Hour / time.Microsecond), 1, 1}
+	run := func(id string) []int64 {
+		t.Helper()
+
+		reply, err := gcraScript.Run(t.Context(), client, []string{"k"}, append(args, id)...).Int64Slice()
+		require.NoError(t, err)
+
+		return reply
+	}
+
+	first := run("call-1")
+	assert.Equal(t, int64(1), first[0])
+
+	assert.Equal(t, first, run("call-1"), "a resent call gets its own answer, not a denial")
+	assert.Equal(t, int64(0), run("call-2")[0], "another call is counted against the hour")
+	assert.Equal(t, int64(0), run("")[0], "a Peek sees the hour too")
+}
+
+func TestUnavailableKeepsAPassedDeadline(t *testing.T) {
+	t.Parallel()
+
+	errNet := errors.New("i/o timeout")
+
+	ctx, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer cancel()
+
+	// ctx.Err() may still be nil right at the deadline; the passed deadline is
+	// enough.
+	err := unavailable(deadlineOnly{ctx}, errNet)
+	require.ErrorIs(t, err, ratelimit.ErrUnavailable)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.ErrorIs(t, err, errNet)
+
+	err = unavailable(t.Context(), errNet)
+	require.NotErrorIs(t, err, context.DeadlineExceeded)
+	require.NotErrorIs(t, err, context.Canceled)
+}
+
+// deadlineOnly is a context whose timer has not fired yet: a deadline, no Err.
+type deadlineOnly struct{ context.Context } //nolint:containedctx // a test double of a context
+
+func (deadlineOnly) Err() error { return nil }
 
 func TestMetrics(t *testing.T) {
 	t.Parallel()

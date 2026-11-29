@@ -45,7 +45,8 @@ type Decision struct {
 	TAT int64
 
 	// Remaining is how many more requests of weight 1 would be allowed now,
-	// after this one when Allowed.
+	// after this one when Allowed; when not, what a smaller request may still
+	// take.
 	Remaining int64
 
 	// RetryAfter is how long until the request would be allowed; 0 when
@@ -69,7 +70,7 @@ func Decide(p Params) Decision {
 		return Decision{
 			Allowed:    false,
 			TAT:        tat,
-			Remaining:  0,
+			Remaining:  max(0, (p.Now-(tat-burstOffset))/p.Interval), // smaller requests may still fit
 			RetryAfter: -diff,
 			ResetAfter: tat - p.Now,
 		}

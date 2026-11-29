@@ -67,7 +67,8 @@ func ExampleLimiter() {
 }
 
 // A weighted call takes several requests at once, all or none: an export of
-// 40 rows from a quota of 100 rows a minute.
+// 40 rows from a quota of 100 rows a minute. A rejected call takes nothing and
+// tells what a smaller one may still take.
 func ExampleLimiter_allowN() {
 	limiter := ratelimit.NewMemory()
 	limit := ratelimit.Limit{Rate: 100, Period: time.Minute, Burst: 100}
@@ -86,5 +87,5 @@ func ExampleLimiter_allowN() {
 	// Output:
 	// true 60
 	// true 20
-	// false 0
+	// false 20
 }

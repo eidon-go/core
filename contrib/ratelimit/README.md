@@ -91,7 +91,10 @@ not limited for longer.
 |---|---|---|
 | `Rate` | > 0 | requests per `Period` |
 | `Period` | > 0 | `time.Duration`; `Period / Rate` ≥ 1µs (`MinInterval`) |
-| `Burst` | ≥ 0; 0 = `Rate` | requests an idle subject may send at once (`EffectiveBurst`) |
+| `Burst` | ≥ 0; 0 = `Rate` | requests an idle subject may send at once (`EffectiveBurst`); `Period / Rate × burst` ≤ 100 years (`MaxSpan`) |
+
+`MaxSpan` keeps every duration of a `Result` within `time.Duration` and every time of the Redis
+script exact; no real limit comes near it.
 
 `PerSecond`, `PerMinute` and `PerHour` build a `Limit` with the whole quota as burst.
 `Limit.Validate` reports every problem at once (each wraps `ErrInvalidLimit`).
@@ -118,7 +121,8 @@ type Limiter interface {
   burst is lowered below the weights callers pass.
 - `Peek` reports what `Allow` would decide without counting: for limits that count only some
   outcomes. `Reset` forgets a subject under a rule.
-- `Result.Limit` is the limit of the decision with its burst resolved.
+- `Result.Limit` is the limit of the decision with its burst resolved. `Result.Remaining` is what
+  requests of weight 1 may still take now — after a rejected weighted call too.
 - `ValidateCall` / `ValidateKey` are the argument checks every implementation runs first, so a
   fake or a custom `Limiter` rejects the same calls.
 
@@ -152,18 +156,20 @@ On `ErrUnavailable` the `Result` is the zero value, and whether the request pass
 caller's decision. Failing open — let it pass, log, alert on the metric — is right for most
 limits: an outage of the limiter must not take the service down with it. Fail closed only where
 the limit protects something costly. The middleware makes this choice per rule (`FailClosed`).
-When the call's `ctx` ended (the client went away), the error also wraps `ctx.Err()`:
-`errors.Is(err, context.Canceled)` tells it from an outage.
+When the call's `ctx` ended (the client went away) or its deadline passed (`Timeout`), the error
+also wraps `context.Canceled` / `context.DeadlineExceeded`, whichever timer fired first:
+`errors.Is(err, context.Canceled)` tells a client that went away from an outage.
 
 ## Implementations
 
 ### Memory
 
 `ratelimit.NewMemory(opts...)` counts in process memory with the same results as Redis: tests
-and single-instance services. A subject back to its full burst carries no state; whenever the
-entries have doubled since the last sweep (from 1024 on), such entries are dropped, so memory
-stays bounded by the active subjects — also when clients rotate addresses. No goroutines, no
-shutdown.
+and single-instance services. A subject back to its full burst carries no state; such entries are
+dropped by a sweep once the entries have doubled, or as many calls as there are entries were made,
+since the last sweep (from 1024 on; amortized O(1) per call). Memory stays bounded by the active
+subjects — also when clients rotate addresses, also when no new subject arrives. Like Redis it
+keeps a SHA-256 of the subject. No goroutines, no shutdown.
 
 In tests of a service, `NewMemory(ratelimit.WithClock(clock))` is the fake: the same decisions as
 Redis, on a clock the test moves.
@@ -184,6 +190,9 @@ cluster, Sentinel), **Redis ≥ 5**. No I/O in the constructor; the script is lo
 - The script reads the server's clock (`TIME`) and computes `RetryAfter` / `ResetAfter` itself, so
   neither the clocks of the instances nor replica expiry matter. Keys expire once the subject is
   back to its full burst.
+- Every counting call carries a random id, stored with the state. go-redis resends a command when
+  the connection breaks before the reply (`MaxRetries`); the resent script recognises its own id
+  and returns its first answer instead of being counted twice and denied.
 
 | `Config` field | Default | |
 |---|---|---|

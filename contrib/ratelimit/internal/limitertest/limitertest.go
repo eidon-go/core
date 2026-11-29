@@ -156,6 +156,7 @@ func weights(t *testing.T, ctx context.Context, l ratelimit.Limiter, _ func(time
 	require.NoError(t, err)
 	assert.False(t, res.Allowed, "3 do not fit into 2")
 	assert.Equal(t, tick, res.RetryAfter)
+	assert.Equal(t, 2, res.Remaining, "what smaller requests may still take")
 
 	res, err = l.AllowN(ctx, rule, subject, limit, 2)
 	require.NoError(t, err)

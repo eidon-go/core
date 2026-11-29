@@ -158,24 +158,30 @@ func (l *limiterMiddleware) wrap(next http.Handler) http.Handler {
 // current returns the compiled rules for the *Rules the source returns now,
 // validating a new pointer once.
 func (l *limiterMiddleware) current(ctx context.Context) *compiled {
-	rules := l.rules()
+	for {
+		// The state first, then the source: a source read older than the state
+		// can then only lose the swap below, never replace newer rules.
+		state := l.state.Load()
+		rules := l.rules()
 
-	state := l.state.Load()
-	if state.seen == rules {
-		return state.active
+		if state.seen == rules {
+			return state.active
+		}
+
+		next := &rulesState{seen: rules, active: state.active}
+
+		if err := rules.Validate(); err != nil {
+			l.opts.logger.ErrorContext(ctx, "rate limit rules ignored, the last valid rules stay",
+				slog.Any("error", err))
+		} else {
+			next.active = compile(rules, l.opts.name)
+		}
+
+		if l.state.CompareAndSwap(state, next) {
+			return next.active
+		}
+		// Another request changed the state meanwhile: read both again.
 	}
-
-	next := &rulesState{seen: rules, active: state.active}
-
-	if err := rules.Validate(); err != nil {
-		l.opts.logger.ErrorContext(ctx, "rate limit rules ignored, the last valid rules stay", slog.Any("error", err))
-	} else {
-		next.active = compile(rules, l.opts.name)
-	}
-
-	l.state.CompareAndSwap(state, next) // a lost race: another request stored the same pointer
-
-	return next.active
 }
 
 // limit counts r and reports whether it may pass; when not, it has answered.

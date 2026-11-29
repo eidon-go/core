@@ -8,6 +8,7 @@ package redis
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -32,7 +33,9 @@ var errBadReply = errors.New("ratelimit/redis: unexpected script reply")
 const replyLen = 4
 
 // Limiter counts in Redis. One call is one round trip: a Lua script on one
-// key, <Prefix>:{<sha256(subject)>}:<rule>. The braces are a cluster hash
+// key, <Prefix>:{<sha256(subject)>}:<rule>. Every counting call carries a
+// random id, stored with the state: a script go-redis resends after a broken
+// connection is recognised and counted once, not denied by its own first run. The braces are a cluster hash
 // tag: every rule of one subject lives in one slot, so several of them can
 // later be checked in one script. The key holds one timestamp and expires
 // once the subject is back to its full burst. The script computes RetryAfter
@@ -137,13 +140,13 @@ func (l *Limiter) run(
 	ctx, cancel := l.withTimeout(ctx)
 	defer cancel()
 
-	countArg := "0"
+	callID := "" // Peek: count nothing
 	if count {
-		countArg = "1"
+		callID = rand.Text() // makes a resent script (go-redis retries) count once
 	}
 
 	reply, err := gcraScript.Run(ctx, l.client, []string{l.key(rule, subject)},
-		gcra.Interval(limit.Period, limit.Rate), limit.EffectiveBurst(), n, countArg).Int64Slice()
+		gcra.Interval(limit.Period, limit.Rate), limit.EffectiveBurst(), n, callID).Int64Slice()
 	if err != nil {
 		return ratelimit.Result{}, unavailable(ctx, err)
 	}
@@ -179,11 +182,17 @@ func (l *Limiter) key(rule, subject string) string {
 }
 
 // unavailable wraps a store error. When ctx ended (the caller's cancel, its
-// deadline or Config.Timeout), ctx.Err() joins the chain — go-redis may report
+// deadline or Config.Timeout), its error joins the chain — go-redis may report
 // it as a network timeout — so errors.Is(err, context.Canceled) tells a client
-// that went away from an outage.
+// that went away from an outage. A deadline that has passed counts as ended
+// even before ctx's timer fired: the socket deadline may fire first.
 func unavailable(ctx context.Context, err error) error {
-	if cerr := ctx.Err(); cerr != nil && !errors.Is(err, cerr) {
+	cerr := ctx.Err()
+	if deadline, ok := ctx.Deadline(); cerr == nil && ok && !time.Now().Before(deadline) {
+		cerr = context.DeadlineExceeded
+	}
+
+	if cerr != nil && !errors.Is(err, cerr) {
 		return fmt.Errorf("%w: %w (%w)", ratelimit.ErrUnavailable, err, cerr)
 	}
 

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -419,4 +420,37 @@ func TestRateLimitHeaders(t *testing.T) {
 	assert.Equal(t, `"/create";q=2;w=60`, rec.Header().Get("Ratelimit-Policy"), "Default did not count it")
 	assert.Equal(t, `"/create";r=0;t=60`, rec.Header().Get("Ratelimit"))
 	assert.Equal(t, "30", rec.Header().Get("Retry-After"))
+
+	routeOnly := newFixture(t, &rlmw.Rules{
+		Enabled: true,
+		Routes:  []rlmw.Route{{Path: "/create", Rule: *perMinute(2)}},
+	}, rlmw.WithRateLimitHeaders(true))
+
+	rec = do(t, routeOnly.handler, client, "/other")
+	assert.Equal(t, http.StatusNoContent, rec.Code, "no rule counts it")
+	assert.Empty(t, rec.Header().Get("Ratelimit"), "nothing counted, nothing to tell")
+}
+
+func TestSwappedRulesSettleOnTheLatest(t *testing.T) {
+	t.Parallel()
+
+	f := newFixture(t, &rlmw.Rules{Enabled: true, Default: perMinute(1000)})
+
+	var wg sync.WaitGroup
+
+	for i := range 50 {
+		wg.Go(func() {
+			f.rules.Store(&rlmw.Rules{Enabled: true, Default: perMinute(1000 + i)})
+			do(t, f.handler, "198.51.100.1:1", "/")
+		})
+	}
+
+	wg.Wait()
+
+	// The latest pointer is a strict limit: whatever the interleaving above,
+	// the middleware must not keep an older one.
+	f.rules.Store(&rlmw.Rules{Enabled: true, Default: perMinute(1)})
+
+	assert.Equal(t, http.StatusNoContent, do(t, f.handler, client, "/").Code)
+	assert.Equal(t, http.StatusTooManyRequests, do(t, f.handler, client, "/").Code)
 }

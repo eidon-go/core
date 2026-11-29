@@ -56,6 +56,7 @@ func TestDecideWeights(t *testing.T) {
 	d = gcra.Decide(p)
 	assert.False(t, d.Allowed, "one interval refills one, not two")
 	assert.Equal(t, int64(second), d.RetryAfter)
+	assert.Equal(t, int64(1), d.Remaining, "a request of weight 1 still fits")
 }
 
 func TestInterval(t *testing.T) {

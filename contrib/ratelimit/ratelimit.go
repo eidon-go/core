@@ -24,9 +24,17 @@ import (
 	"time"
 )
 
-// MinInterval is the shortest emission interval (Period / Rate) a Limit may
-// have: the store counts in microseconds.
-const MinInterval = time.Microsecond
+const (
+	// MinInterval is the shortest emission interval (Period / Rate) a Limit
+	// may have: the store counts in microseconds.
+	MinInterval = time.Microsecond
+
+	// MaxSpan is the longest a Limit may hold a subject: its burst of
+	// emission intervals, Period / Rate × EffectiveBurst. It keeps every
+	// duration of a Result within time.Duration and every time of the Redis
+	// script exact in Lua's doubles (2^53 µs).
+	MaxSpan = 100 * 365 * 24 * time.Hour
+)
 
 var (
 	// ErrInvalidLimit is wrapped by every Limit.Validate error, and returned by
@@ -60,8 +68,8 @@ type Limit struct {
 	// Rate is the number of requests per Period. > 0.
 	Rate int `json:"rate" yaml:"rate"`
 
-	// Period is the span Rate is counted over. > 0, and Period/Rate must be at
-	// least MinInterval.
+	// Period is the span Rate is counted over. > 0; Period/Rate must be at
+	// least MinInterval, and Period/Rate × the burst at most MaxSpan.
 	Period time.Duration `json:"period" yaml:"period"`
 
 	// Burst is the number of requests an idle subject may send at once.
@@ -90,13 +98,23 @@ func (l Limit) Validate() error {
 		errs = append(errs, fmt.Errorf("%w: period %s must be positive", ErrInvalidLimit, l.Period))
 	}
 
-	if l.Rate > 0 && l.Period > 0 && l.Period/time.Duration(l.Rate) < MinInterval {
-		errs = append(errs, fmt.Errorf("%w: %d per %s is more than one per %s",
-			ErrInvalidLimit, l.Rate, l.Period, MinInterval))
-	}
-
 	if l.Burst < 0 {
 		errs = append(errs, fmt.Errorf("%w: burst %d must not be negative", ErrInvalidLimit, l.Burst))
+	}
+
+	if l.Rate > 0 && l.Period > 0 {
+		interval := l.Period / time.Duration(l.Rate)
+
+		if interval < MinInterval {
+			errs = append(errs, fmt.Errorf("%w: %d per %s is more than one per %s",
+				ErrInvalidLimit, l.Rate, l.Period, MinInterval))
+		}
+
+		// interval × burst > MaxSpan, without overflowing the product.
+		if l.Burst >= 0 && interval > 0 && int64(l.EffectiveBurst()) > int64(MaxSpan/interval) {
+			errs = append(errs, fmt.Errorf("%w: a burst of %d every %s holds a subject longer than %s",
+				ErrInvalidLimit, l.EffectiveBurst(), interval, MaxSpan))
+		}
 	}
 
 	return errors.Join(errs...)

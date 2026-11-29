@@ -2,6 +2,7 @@ package ratelimit
 
 import (
 	"context"
+	"crypto/sha256"
 	"strconv"
 	"testing"
 	"time"
@@ -111,6 +112,51 @@ func TestMemorySweepsSubjectsBackToTheirBurst(t *testing.T) {
 
 	assert.Len(t, m.state, 1, "the sweep at minSweep entries keeps only the active subject")
 	assert.Equal(t, minSweep, m.sweepAt)
+}
+
+func TestMemorySweepsWithoutNewSubjects(t *testing.T) {
+	t.Parallel()
+
+	clock := &manualClock{now: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)}
+	m := NewMemory(WithClock(clock.Now))
+	limit := PerSecond(1)
+
+	for i := range 10 {
+		_, err := m.Allow(t.Context(), "login", "client-"+strconv.Itoa(i), limit)
+		require.NoError(t, err)
+	}
+
+	clock.Advance(time.Second) // the ten are back to their burst
+
+	for range minSweep {
+		clock.Advance(time.Second)
+
+		_, err := m.Allow(t.Context(), "login", "busy", limit) // one subject, no new entries
+		require.NoError(t, err)
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	assert.Len(t, m.state, 1, "swept after as many calls, though the entries never doubled")
+	assert.Less(t, m.calls, minSweep, "the count restarted at the sweep")
+}
+
+func TestMemoryKeepsNoPlainSubject(t *testing.T) {
+	t.Parallel()
+
+	m := NewMemory()
+
+	_, err := m.Allow(t.Context(), "login", "a@example.com", PerSecond(1))
+	require.NoError(t, err)
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	for key := range m.state {
+		assert.Equal(t, "login", key.rule)
+		assert.Equal(t, sha256.Sum256([]byte("a@example.com")), key.subject)
+	}
 }
 
 func TestMemoryPeekAndRejectionsStoreNothing(t *testing.T) {
