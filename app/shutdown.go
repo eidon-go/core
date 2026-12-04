@@ -29,37 +29,67 @@ type runWait struct {
 	first int
 }
 
-// shutdown shuts components down under one timeout: every runner
-// concurrently, then (if wait is set) waits for their Run to return, then
-// every other component in reverse order.
-func (a *App) shutdown(ctx context.Context, components []lifecycle.Resource, wait *runWait) error {
-	a.state.Store(int32(stateStopping))
-
-	timeout := a.shutdownTimeout
-	if timeout <= 0 {
-		timeout = DefaultShutdownTimeout
+// shutdownBudget is the shutdown timeout in effect.
+func (a *App) shutdownBudget() time.Duration {
+	if a.shutdownTimeout <= 0 {
+		return DefaultShutdownTimeout
 	}
 
-	shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
+	return a.shutdownTimeout
+}
+
+// shutdownCtx is the pair of contexts of the shutdown phase: App bounds its
+// waits with own, which the shutdown hooks cannot touch; components (and
+// observers) get call, which carries the values of the hooks' ctx and is done
+// no later than own.
+type shutdownCtx struct {
+	own  context.Context //nolint:containedctx // see the type doc
+	call context.Context //nolint:containedctx // see the type doc
+}
+
+// shutdown shuts components down under one timeout: every runner
+// concurrently, then (if wait is set) waits for their Run to return, then
+// every other component in reverse order. With shutdown hooks, the timeout
+// ends no later than the deadline they were given.
+func (a *App) shutdown(ctx context.Context, components []lifecycle.Resource, wait *runWait, stop *stopping) error {
+	a.state.Store(int32(stateStopping))
+
+	own, cancel := context.WithTimeout(context.WithoutCancel(ctx), a.shutdownBudget())
 	defer cancel()
 
-	errs := a.shutdownRunners(shutdownCtx, components)
+	call := own
+
+	if stop.ctx != nil {
+		var (
+			cancelOwn context.CancelFunc
+			release   func()
+		)
+
+		own, cancelOwn = context.WithDeadline(own, stop.deadline)
+		defer cancelOwn()
+
+		call, release = bind(stop.ctx, own)
+		defer release()
+	}
+
+	sctx := shutdownCtx{own: own, call: call}
+	errs := a.shutdownRunners(sctx, components)
 
 	if wait != nil {
-		errs = append(errs, wait.collect(shutdownCtx)...)
+		errs = append(errs, wait.collect(own)...)
 	}
 
 	for _, c := range slices.Backward(components) {
 		if _, ok := c.(lifecycle.Runner); !ok {
-			errs = append(errs, a.shutdownOne(shutdownCtx, c, "resource"))
+			errs = append(errs, a.shutdownOne(sctx, c, "resource"))
 		}
 	}
 
 	err := errors.Join(errs...)
 	if err != nil {
-		a.Logger().ErrorContext(shutdownCtx, "app stopped with errors", slog.Any("err", err))
+		a.Logger().ErrorContext(call, "app stopped with errors", slog.Any("err", err))
 	} else {
-		a.Logger().InfoContext(shutdownCtx, "app stopped")
+		a.Logger().InfoContext(call, "app stopped")
 	}
 
 	return err
@@ -69,7 +99,7 @@ func (a *App) shutdown(ctx context.Context, components []lifecycle.Resource, wai
 // drain does not eat into the budget of the others: runners do not depend on
 // each other, only on the resources shut down after them. The errors are in
 // reverse registration order.
-func (a *App) shutdownRunners(ctx context.Context, components []lifecycle.Resource) []error {
+func (a *App) shutdownRunners(ctx shutdownCtx, components []lifecycle.Resource) []error {
 	var runners []lifecycle.Resource
 
 	for _, c := range slices.Backward(components) {
@@ -97,19 +127,19 @@ func (a *App) shutdownRunners(ctx context.Context, components []lifecycle.Resour
 // rest. A Shutdown that panics is reported as ErrShutdownPanicked: Shutdown
 // also runs after a failed startup, on components that were never started,
 // and one faulty component must not hide the start error or skip the rest.
-func (a *App) shutdownOne(ctx context.Context, c lifecycle.Resource, kind string) error {
+func (a *App) shutdownOne(ctx shutdownCtx, c lifecycle.Resource, kind string) error {
 	done := make(chan error, 1)
 	begin := time.Now()
 
-	go func() { done <- callShutdown(ctx, c) }()
+	go func() { done <- callShutdown(ctx.call, c) }()
 
-	err := awaitShutdown(ctx, done, begin)
+	err := awaitShutdown(ctx.own, done, begin)
 
-	a.observe(ctx, PhaseShutdown, c, time.Since(begin), err)
+	a.observe(ctx.call, PhaseShutdown, c, time.Since(begin), err)
 
 	if err != nil {
 		name := lifecycle.NameOf(c)
-		a.Logger().ErrorContext(ctx, kind+" shutdown failed", slog.String("component", name), slog.Any("err", err))
+		a.Logger().ErrorContext(ctx.call, kind+" shutdown failed", slog.String("component", name), slog.Any("err", err))
 
 		return fmt.Errorf("shutdown %s: %w", name, err)
 	}
@@ -149,11 +179,25 @@ func awaitShutdown(ctx context.Context, done <-chan error, begin time.Time) erro
 
 // timeoutErr marks an error returned after the deadline as a timeout.
 func timeoutErr(ctx context.Context, err error) error {
-	if err != nil && ctx.Err() != nil && !errors.Is(err, ErrShutdownTimeout) {
+	if err != nil && expired(ctx) && !errors.Is(err, ErrShutdownTimeout) {
 		return fmt.Errorf("%w: %w", ErrShutdownTimeout, err)
 	}
 
 	return err
+}
+
+// expired reports whether ctx is done or its deadline has passed. The ctx a
+// component gets ends at the same deadline as App's own, but through another
+// timer (with shutdown hooks): a Shutdown that returns its ctx's error may be
+// seen before App's ctx is done.
+func expired(ctx context.Context) bool {
+	if ctx.Err() != nil {
+		return true
+	}
+
+	d, ok := ctx.Deadline()
+
+	return ok && !time.Now().Before(d)
 }
 
 // collect waits until every Run has returned or ctx expires, and returns the

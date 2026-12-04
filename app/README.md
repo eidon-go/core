@@ -29,7 +29,9 @@ func main() {
 1. **Start.** Every `lifecycle.Starter` is started in registration order. If one fails (or the
    start timeout or a signal hits), every component is shut down as in step 3 — the started ones,
    the one that failed and the ones never started, since any of them may hold resources from
-   construction on. A failure is returned; a signal is a clean stop.
+   construction on. A failure is returned; a signal is a clean stop. The ctx every `Start` gets is
+   cancelled once the start phase is over: background work launched in `Start` needs a context of
+   its own.
 2. **Run.** Every `lifecycle.Runner` runs concurrently until the context passed to `Run` is
    cancelled, a shutdown signal arrives, or any runner returns. A runner returning `nil` early is
    reported as `ErrRunnerStopped`. Without runners the app runs until the context is cancelled or
@@ -66,9 +68,12 @@ may be called once (`ErrAlreadyStarted` afterwards).
 | `WithSignals(sigs...)` | SIGINT, SIGTERM | `WithSignals()` disables signal handling |
 | `WithHealthcheckTimeout(d)` | none | per-component bound in `Healthcheck` / `HealthReport` |
 | `WithObserver(fn)` | none | called after every Start, Run and Shutdown with an `Event` |
+| `WithStartHook(fn)` | none | wraps the start phase (see [Hooks](#hooks-around-start-and-shutdown)) |
+| `WithShutdownHook(fn)` | none | wraps the shutdown phase and gets its cause |
 
 After the first signal the default signal behavior is restored, so a second Ctrl+C terminates a
-shutdown that hangs.
+shutdown that hangs. A signal cancels the context with a `*app.SignalError` cause (it matches
+`context.Canceled` in `errors.Is`), which is what the `app stopping` log and shutdown hooks show.
 
 ## Registration
 
@@ -129,7 +134,64 @@ goroutine, and runners are shut down concurrently); keep them fast and safe for 
 stops waiting — for an abandoned Shutdown that is before the call returns — and the Run event of
 an abandoned runner may arrive after `App.Run` has returned. Events do not come in pairs: after a
 failed startup every component gets a Shutdown event, including those that never got a Start or
-Run event.
+Run event. Start and Shutdown events get the ctx of the phase, with the values of the hooks below.
+
+## Hooks around start and shutdown
+
+An observer runs after a call, so it cannot be the parent of what happens inside it. A hook wraps
+a whole phase: `fn` runs before it and may return a ctx derived from its own, whose values reach
+every `Start` (or `Shutdown`) and its observer event; `end` is called once the phase is over. That
+makes every client span of the startup — a SQL ping, a Redis `PING`, a broker metadata request —
+part of one trace:
+
+```go
+tracer := otel.Tracer("app")
+
+a := app.New(
+    app.WithStartHook(func(ctx context.Context) (context.Context, func(error)) {
+        ctx, span := tracer.Start(ctx, "app.start", trace.WithNewRoot())
+        return ctx, func(err error) { endSpan(span, err) }
+    }),
+    app.WithShutdownHook(func(ctx context.Context, cause error) (context.Context, func(error)) {
+        ctx, span := tracer.Start(ctx, "app.shutdown", trace.WithNewRoot(),
+            trace.WithAttributes(attribute.String("app.shutdown.cause", cause.Error())))
+        return ctx, func(err error) { endSpan(span, err) }
+    }),
+)
+```
+
+Hooks are also the place for logic at the edges of a phase: log the startup duration, tell the
+orchestrator the service is ready, deregister from service discovery as the shutdown begins.
+
+- **A hook cannot change the lifecycle.** There is no `next`: App makes every call itself, and
+  the hook sees errors read-only. Work that may fail the startup belongs in a component.
+- **The returned ctx adds values only.** Its cancellation and deadline cannot be weaker than
+  those of the phase (`context.WithoutCancel` keeps only the values); a ctx not derived from the
+  hook's (`nil`, `context.Background()`) or already done is ignored with a warning.
+- **`end` is called exactly once** for every `fn` that returned:
+  - start: `nil` once the app is running (readiness no longer fails because of the state), the
+    start error, or the cause of a stop during startup;
+  - shutdown: the errors that arose after `fn` — a runner that failed during the shutdown delay
+    and the shutdown errors (`ErrShutdownTimeout` included). It does not get the cause again, so
+    after a clean stop it gets `nil`.
+- **When.** The start hook's ctx carries the start timeout; it is cancelled when the start phase
+  ends, so a component must not keep it (see `lifecycle.Starter`). The shutdown hook runs as soon
+  as App decides to stop — readiness already fails, runners still serve, before the shutdown delay
+  — with a deadline covering the delay and the shutdown timeout. Shutdown hooks run after the
+  start hooks' `end`.
+- **The shutdown `cause`** (never nil): a signal → `*SignalError`; `Run`'s ctx cancelled →
+  `context.Cause(ctx)`; a runner returned → `run <name>: <err>` or `ErrRunnerStopped`; the startup
+  failed → `start <name>: <err>`. A ctx done during startup wins over a start error.
+- **Nesting and panics.** Repeated options add hooks; the first one added is the outermost (its
+  `fn` runs first, its `end` last). A panic in `fn` or `end` is recovered and logged; the phase
+  goes on with the previous hook's ctx, and a hook whose `fn` panicked gets no `end`.
+- **Synchronous.** Hooks count toward the start timeout and the shutdown budget; keep them fast.
+  An abandoned `Shutdown` may still use the ctx after `end`; after a second signal the process
+  exits without `end`.
+- **No hook around `Run` or `Healthcheck`.** A ctx derived for `Run` would carry, e.g., a span
+  into every request the runner handles. If the telemetry provider is itself a component, it is
+  shut down before the shutdown hook's `end`: end the span (and flush) from the hook only if the
+  provider outlives the app, or accept that the shutdown span is not exported.
 
 ## Testing
 
