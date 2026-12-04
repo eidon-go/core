@@ -7,7 +7,9 @@
 // grpc.ServiceRegistrar, so generated RegisterXxxServer functions and
 // reflection.Register accept it. The server is instrumented with otelgrpc by
 // default; the standard health service is opt-in via WithHealth; panic
-// recovery is in the middleware package.
+// recovery is in the middleware package. Every RPC runs in a logscope scope:
+// attributes that an interceptor adds with logscope.Add are logged by the
+// interceptors around it too, with a logscope.Handler logger.
 package grpc
 
 import (

@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"log/slog"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -35,6 +36,7 @@ import (
 	grpcsrv "github.com/eidon-go/core/contrib/grpc"
 	"github.com/eidon-go/core/lifecycle"
 	"github.com/eidon-go/core/lifecycle/lifecycletest"
+	"github.com/eidon-go/core/logscope"
 )
 
 func TestServer_Contract(t *testing.T) {
@@ -606,6 +608,59 @@ func TestServer_Interceptors(t *testing.T) {
 	defer mu.Unlock()
 
 	assert.Equal(t, []string{"u1", "u2", "u3", "raw", "s1", "s2"}, order)
+}
+
+// TestServer_LogScope checks that every RPC runs in a logscope scope: what an
+// inner interceptor adds is seen by the outer one after the call, for unary
+// RPCs and streams.
+func TestServer_LogScope(t *testing.T) {
+	t.Parallel()
+
+	user := slog.String("user.id", "u-1")
+	unarySeen := make(chan []slog.Attr, 1)
+	streamSeen := make(chan []slog.Attr, 1)
+
+	srv, ts := newServer(t,
+		grpcsrv.WithUnaryInterceptors(
+			func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, h grpc.UnaryHandler) (any, error) {
+				resp, err := h(ctx, req)
+				unarySeen <- logscope.Attrs(ctx)
+
+				return resp, err
+			},
+			func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, h grpc.UnaryHandler) (any, error) {
+				logscope.Add(ctx, user)
+
+				return h(ctx, req)
+			},
+		),
+		grpcsrv.WithStreamInterceptors(
+			func(srv any, ss grpc.ServerStream, _ *grpc.StreamServerInfo, h grpc.StreamHandler) error {
+				err := h(srv, ss)
+				streamSeen <- logscope.Attrs(ss.Context())
+
+				return err
+			},
+			func(srv any, ss grpc.ServerStream, _ *grpc.StreamServerInfo, h grpc.StreamHandler) error {
+				logscope.Add(ss.Context(), user)
+
+				return h(srv, ss)
+			},
+		),
+	)
+	serve(t.Context(), t, srv)
+	close(ts.release)
+
+	conn := dial(t, srv)
+	require.NoError(t, invoke(t.Context(), conn))
+	assert.Equal(t, []slog.Attr{user}, waitFor(t, unarySeen), "unary")
+
+	st, err := conn.NewStream(t.Context(), &grpc.StreamDesc{ServerStreams: true}, methodStream)
+	require.NoError(t, err)
+	require.NoError(t, st.SendMsg(&emptypb.Empty{}))
+	require.NoError(t, st.CloseSend())
+	require.NoError(t, st.RecvMsg(&emptypb.Empty{}))
+	assert.Equal(t, []slog.Attr{user}, waitFor(t, streamSeen), "stream")
 }
 
 func TestServer_Config(t *testing.T) {

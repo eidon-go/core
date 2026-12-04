@@ -6,7 +6,9 @@
 // The server speaks HTTP/1.1 and HTTP/2 — over TLS with WithTLSConfig, or
 // cleartext (h2c) with Config.UnencryptedHTTP2 — and is instrumented with
 // otelhttp by default. Readiness and liveness probes are opt-in via
-// WithProbes; panic recovery is in the middleware package.
+// WithProbes; panic recovery is in the middleware package. Every request runs
+// in a logscope scope: attributes that a middleware adds with logscope.Add are
+// logged by the middleware around it too, with a logscope.Handler logger.
 package http2
 
 import (
@@ -23,6 +25,7 @@ import (
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 
 	"github.com/eidon-go/core/lifecycle"
+	"github.com/eidon-go/core/logscope"
 )
 
 // Server is an HTTP server that implements lifecycle.Starter, Runner,
@@ -251,8 +254,10 @@ func wrap(err error) error {
 	return fmt.Errorf("http2: %w", err)
 }
 
-// buildHandler wraps handler with otelhttp and, outermost, the probes, so that
-// probe requests are not traced.
+// buildHandler wraps handler with otelhttp, a log scope (logscope) per request
+// and, outermost, the probes, so that probe requests are not traced. The scope
+// is opened outside otelhttp: a request copied inside it would hide the
+// pattern http.ServeMux sets from the span renaming (spanName).
 func buildHandler(handler http.Handler, o options) http.Handler {
 	otelOpts := append([]otelhttp.Option{
 		otelhttp.WithTracerProvider(o.tracerProvider),
@@ -261,13 +266,23 @@ func buildHandler(handler http.Handler, o options) http.Handler {
 		otelhttp.WithSpanNameFormatter(spanName),
 	}, o.otelOptions...)
 
-	h := otelhttp.NewHandler(handler, o.name, otelOpts...)
+	h := withLogScope(otelhttp.NewHandler(handler, o.name, otelOpts...))
 
 	if o.probes {
 		h = probes(h, o.readiness)
 	}
 
 	return h
+}
+
+// withLogScope opens a logscope scope for every request before the handler and
+// its middleware run, so what an inner middleware adds with logscope.Add (the
+// user of the request) reaches the lines its outer middleware logs after the
+// call: access logs, middleware.Recover.
+func withLogScope(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		next.ServeHTTP(w, r.WithContext(logscope.New(r.Context())))
+	})
 }
 
 // spanName names a server span "{method} {route}" once http.ServeMux has

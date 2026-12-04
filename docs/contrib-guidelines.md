@@ -9,7 +9,8 @@ reason in its README.
 
 - One Go module per integration (`contrib/<name>/go.mod`, module path
   `github.com/eidon-go/core/contrib/<name>`), tagged `contrib/<name>/vX.Y.Z`.
-- Depend on `github.com/eidon-go/core` for `lifecycle`, `retry` and `consume` only. Never import `core/app`
+- Depend on `github.com/eidon-go/core` for `lifecycle`, `retry`, `consume` and `logscope` only (servers
+  open a `logscope` scope per request so middleware can share log attributes). Never import `core/app`
   (components must work without it) or `core/config` (configuration comes in as a struct).
   Exception: `contrib/config/<backend>` modules (e.g. `contrib/config/etcd`) implement `config.KV` and therefore
   import `config` — and nothing else from it; the rest of their rules are in

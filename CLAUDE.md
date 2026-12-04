@@ -164,7 +164,8 @@ published `go.mod` files.
 
 Dependency rules between packages/modules (from `docs/contrib-guidelines.md`):
 `lifecycle` depends only on stdlib. Integration modules may import only `core/lifecycle`,
-`core/retry` and `core/consume` — never `core/app` or `core/config` (config arrives as a plain `Config` struct).
+`core/retry`, `core/consume` and `core/logscope` (the `http2` and `grpc` servers open a scope per
+request/stream) — never `core/app` or `core/config` (config arrives as a plain `Config` struct).
 Exception: `contrib/config/<backend>` modules implement `config.KV` and import `config` only.
 Format modules (`contrib/config/yaml`) need not import core at all.
 

@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"sync/atomic"
@@ -24,6 +25,7 @@ import (
 	"github.com/eidon-go/core/contrib/http2"
 	"github.com/eidon-go/core/lifecycle"
 	"github.com/eidon-go/core/lifecycle/lifecycletest"
+	"github.com/eidon-go/core/logscope"
 )
 
 func okHandler() http.Handler {
@@ -62,6 +64,36 @@ func TestServer_Serves(t *testing.T) {
 	require.NoError(t, srv.Shutdown(t.Context()))
 	require.NoError(t, waitFor(t, done))
 	require.ErrorIs(t, srv.Healthcheck(t.Context()), http2.ErrNotServing)
+}
+
+// TestServer_LogScope checks that every request runs in a logscope scope: what
+// an inner middleware adds is seen by the outer one after the call.
+func TestServer_LogScope(t *testing.T) {
+	t.Parallel()
+
+	user := slog.String("user.id", "u-1")
+	seen := make(chan []slog.Attr, 1)
+
+	accessLog := func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			next.ServeHTTP(w, r)
+
+			seen <- logscope.Attrs(r.Context())
+		})
+	}
+	auth := func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			logscope.Add(r.Context(), user)
+			next.ServeHTTP(w, r)
+		})
+	}
+
+	srv := newServer(t, accessLog(auth(okHandler())))
+	serve(t.Context(), t, srv)
+
+	resp := get(t.Context(), newClient(), baseURL(srv)+"/")
+	require.NoError(t, resp.err)
+	assert.Equal(t, []slog.Attr{user}, waitFor(t, seen))
 }
 
 func TestServer_ShutdownDrainsInFlightRequests(t *testing.T) {

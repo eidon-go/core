@@ -128,6 +128,26 @@ A nil readiness follows the server alone.
 - Health RPCs of this service bypass the interceptors from `WithUnaryInterceptors` / `WithStreamInterceptors` —
   so authentication does not block probes — and are not traced.
 
+## Log scope
+
+Every RPC and stream runs in a [`logscope`](../../logscope/README.md) scope, opened before the
+interceptors of `WithUnaryInterceptors` / `WithStreamInterceptors` (a stream's scope is in
+`ServerStream.Context()`). An interceptor adds what every line of the RPC should carry with
+`logscope.Add`, and the interceptors around it log it after the call: an authentication
+interceptor adds the user, and the logging interceptor's line and the recovery interceptors' panic
+line carry it. This needs a logger built on `logscope.Handler`:
+
+```go
+logger := slog.New(logscope.Handler(slog.NewJSONHandler(os.Stdout, nil)))
+
+func auth(ctx context.Context, req any, _ *grpc.UnaryServerInfo, h grpc.UnaryHandler) (any, error) {
+    logscope.Add(ctx, slog.String("user.id", userID(ctx)))
+    return h(ctx, req)
+}
+```
+
+RPCs of the built-in health service (`WithHealth`) skip the interceptors and the scope.
+
 ## Middleware
 
 `middleware.RecoverUnary(logger)` and `middleware.RecoverStream(logger)` recover a panic in the
