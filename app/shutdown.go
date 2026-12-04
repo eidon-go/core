@@ -179,11 +179,25 @@ func awaitShutdown(ctx context.Context, done <-chan error, begin time.Time) erro
 
 // timeoutErr marks an error returned after the deadline as a timeout.
 func timeoutErr(ctx context.Context, err error) error {
-	if err != nil && ctx.Err() != nil && !errors.Is(err, ErrShutdownTimeout) {
+	if err != nil && expired(ctx) && !errors.Is(err, ErrShutdownTimeout) {
 		return fmt.Errorf("%w: %w", ErrShutdownTimeout, err)
 	}
 
 	return err
+}
+
+// expired reports whether ctx is done or its deadline has passed. The ctx a
+// component gets ends at the same deadline as App's own, but through another
+// timer (with shutdown hooks): a Shutdown that returns its ctx's error may be
+// seen before App's ctx is done.
+func expired(ctx context.Context) bool {
+	if ctx.Err() != nil {
+		return true
+	}
+
+	d, ok := ctx.Deadline()
+
+	return ok && !time.Now().Before(d)
 }
 
 // collect waits until every Run has returned or ctx expires, and returns the

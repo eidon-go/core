@@ -221,7 +221,9 @@ func bind(got, parent context.Context) (context.Context, func()) {
 	ctx, cancel := context.WithCancelCause(ctx)
 	stop := context.AfterFunc(parent, func() {
 		// At parent's deadline ctx's own deadline ends it, with the same
-		// error; cancelling here would race it with context.Canceled.
+		// error; cancelling here would race it with context.Canceled. A
+		// custom deadline cause of parent (context.WithTimeoutCause) is not
+		// carried over: ctx's cause is context.DeadlineExceeded.
 		if errors.Is(parent.Err(), context.DeadlineExceeded) {
 			if _, ok := parent.Deadline(); ok {
 				return
