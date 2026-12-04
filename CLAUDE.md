@@ -158,6 +158,9 @@ published `go.mod` files.
 - **`retry`** — `retry.Policy` with backoff; `OnRetry` hook for logging, `retry.Forever` only
   bounded by ctx; `retry.ConnectPolicy()` is the default connect policy and `Policy.Logged`
   adds the standard retry log.
+- **`logscope`** — request-scoped log attributes: the outermost layer opens a scope (`New`,
+  idempotent), inner layers `Add` (same key replaces), `Handler` appends them to every `*Context`
+  record. Lets outer access/recovery logs carry what inner middleware (auth) learns.
 
 Dependency rules between packages/modules (from `docs/contrib-guidelines.md`):
 `lifecycle` depends only on stdlib. Integration modules may import only `core/lifecycle`,
