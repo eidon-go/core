@@ -483,6 +483,35 @@ func TestHooks_ReturnedContextCannotWeaken(t *testing.T) {
 	assert.True(t, ok, "Shutdown keeps the shutdown deadline")
 }
 
+// The start hooks' time counts toward the start timeout, also when no
+// Starter is registered to notice it expired: the startup fails.
+func TestStartHook_CountsTowardStartTimeout(t *testing.T) {
+	t.Parallel()
+
+	var endErrs []error
+
+	runner := newRunCtxSpy()
+	a := newApp(
+		app.WithStartTimeout(20*time.Millisecond),
+		app.WithStartHook(func(ctx context.Context) (context.Context, func(error)) {
+			<-ctx.Done()
+
+			return ctx, func(err error) { endErrs = append(endErrs, err) }
+		}),
+	)
+	a.Add(runner)
+
+	require.ErrorIs(t, a.Run(t.Context()), context.DeadlineExceeded)
+	require.Len(t, endErrs, 1)
+	require.ErrorIs(t, endErrs[0], context.DeadlineExceeded)
+
+	select {
+	case <-runner.running:
+		t.Fatal("the runner ran after a failed startup")
+	default:
+	}
+}
+
 // A ctx not derived from the hook's ctx, or one that is already done, is
 // ignored with a warning; end is still called.
 func TestHooks_IgnoredContexts(t *testing.T) {

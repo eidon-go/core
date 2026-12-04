@@ -422,6 +422,12 @@ func (a *App) start(
 		endHooks(err)
 	}
 
+	// The hooks' time counts toward the start timeout, also when no Starter
+	// is left to notice that it has expired.
+	if err := base.Err(); err != nil {
+		return end, fmt.Errorf("start hooks: %w", err)
+	}
+
 	for _, c := range components {
 		s, ok := c.(lifecycle.Starter)
 		if !ok {

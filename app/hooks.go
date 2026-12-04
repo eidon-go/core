@@ -10,9 +10,11 @@ import (
 )
 
 // SignalError is the shutdown cause when a signal (see WithSignals) stopped
-// the app: context.Cause of the ctx App passes on, the cause given to
-// shutdown hooks and the cause in the "app stopping" log. It matches
-// context.Canceled in errors.Is, like the cause of signal.NotifyContext.
+// the app: shutdown hooks get it as their cause, the "app stopping" log
+// records it, and during startup it is context.Cause of the ctx every Start
+// gets. The ctx of Run and of Shutdown do not carry it (they are not
+// cancelled by the signal itself). It matches context.Canceled in
+// errors.Is, like the cause of signal.NotifyContext.
 type SignalError struct {
 	Signal os.Signal
 }
