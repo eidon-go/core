@@ -14,8 +14,11 @@ ctx = logscope.New(ctx)
 logscope.Add(ctx, slog.String("user.id", userID))
 
 // The outer layer's line, written after the call, carries user.id.
-logger.InfoContext(ctx, "request done", "status", status)
+slog.InfoContext(ctx, "request done", "status", status)
 ```
+
+Only loggers built on the wrapped handler add the scope: `slog.SetDefault` does not change a
+`*slog.Logger` created before it, so build injected loggers from `logscope.Handler` too.
 
 A value added with `context.WithValue` flows only inward: the access log or the panic-recovery
 line of an outer layer never sees what authentication found out. A scope is a mutable attribute
@@ -34,5 +37,5 @@ set in the context, opened by the outer layer and filled by the inner ones.
 
 Keep scope attributes per request (user, tenant, route). Per-process values (version, pod)
 belong in the logger or the OpenTelemetry resource. With the OpenTelemetry slog bridge the
-attributes become log record attributes: they are searchable, but they are not index labels, so a
-per-user value adds no cardinality.
+attributes become log record attributes, not resource attributes. A per-user value is still
+high-cardinality: keep it out of index labels and metric labels in the pipeline downstream.
