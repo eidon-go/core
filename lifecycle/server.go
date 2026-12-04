@@ -51,7 +51,10 @@ type ServerFuncs struct {
 	// once, also when Serve never ran, so it must release what Listen
 	// acquired (e.g. close a listener Serve never took). ctx keeps the values
 	// of the stop's ctx; it is cancelled at Shutdown's deadline, together
-	// with the call to Close. If Drain fails, Close is called too, so that
+	// with the call to Close, and Shutdown may return before Drain does, so
+	// Drain must not start work with ctx after that. A stop that begins after
+	// its Shutdown has returned (Shutdown during Start, past its deadline)
+	// gets a ctx without values. If Drain fails, Close is called too, so that
 	// Serve returns. For a graceful stop that takes no ctx, use
 	// DrainBlocking.
 	Drain func(ctx context.Context) error
@@ -323,9 +326,11 @@ func (s *Server) awaitListen(ctx context.Context, listening <-chan struct{}) err
 	case <-listening:
 		return nil
 	case <-ctx.Done():
-		go func() {
+		// The stop follows after this Shutdown has returned, so it must not
+		// use its ctx (see the package documentation).
+		go func() { //nolint:contextcheck,gosec // G118: outlives the caller's ctx on purpose
 			<-listening
-			s.beginStop(ctx)
+			s.beginStop(context.Background())
 			s.forceStop()
 		}()
 
@@ -355,12 +360,19 @@ func (s *Server) beginStop(ctx context.Context) {
 				s.drainErr = err
 			}
 
+			// A drain that was cut off may return after the Shutdown whose
+			// ctx began the stop: log without that ctx's values then.
+			logCtx := ctx //nolint:contextcheck // replaced below when ctx's call may be over
+			if cutOff {
+				logCtx = context.Background()
+			}
+
 			// Logged before drained is closed, so that a Shutdown that
 			// returns has its stop logged.
 			if failed {
-				s.log(ctx, "server stopped", slog.Bool("forced", true), slog.Any("error", err))
+				s.log(logCtx, "server stopped", slog.Bool("forced", true), slog.Any("error", err))
 			} else {
-				s.log(ctx, "server stopped", slog.Bool("forced", cutOff))
+				s.log(logCtx, "server stopped", slog.Bool("forced", cutOff))
 			}
 
 			cancel()

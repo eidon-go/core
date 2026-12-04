@@ -109,7 +109,8 @@ func (r *Releaser) Shutdown(ctx context.Context) error {
 
 	switch {
 	case first && r.background:
-		go r.run(context.WithoutCancel(ctx))
+		// The close ignores ctx and may outlive this call, which owns ctx.
+		go r.run(context.Background()) //nolint:contextcheck,gosec // G118: detached from the caller's ctx on purpose
 	case first:
 		r.run(ctx)
 	}

@@ -707,3 +707,117 @@ func TestDrainBlocking(t *testing.T) {
 
 	require.ErrorIs(t, lifecycle.DrainBlocking(func() { <-release })(ctx), context.DeadlineExceeded)
 }
+
+// ctxRecorder is a slog.Handler that records, per message, the ctxKey value
+// of the ctx the record was logged with.
+type ctxRecorder struct {
+	mu     sync.Mutex
+	values map[string]any
+}
+
+func newCtxRecorder() *ctxRecorder { return &ctxRecorder{values: map[string]any{}} }
+
+func (*ctxRecorder) Enabled(context.Context, slog.Level) bool { return true }
+
+func (r *ctxRecorder) Handle(ctx context.Context, rec slog.Record) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	r.values[rec.Message] = ctx.Value(ctxKey{})
+
+	return nil
+}
+
+func (r *ctxRecorder) WithAttrs([]slog.Attr) slog.Handler { return r }
+
+func (r *ctxRecorder) WithGroup(string) slog.Handler { return r }
+
+func (r *ctxRecorder) value(msg string) (any, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	v, ok := r.values[msg]
+
+	return v, ok
+}
+
+// The ctx of a Shutdown is used only while it runs: a stop that begins after
+// it has returned (it gave up waiting for Listen) gets no values from it.
+func TestServer_StopAfterShutdownReturnedDropsItsValues(t *testing.T) {
+	t.Parallel()
+
+	listening, release := make(chan struct{}), make(chan struct{})
+	drainCtx := make(chan context.Context, 1)
+	s := lifecycle.NewServer(lifecycle.ServerFuncs{
+		Listen: func(context.Context) error {
+			close(listening)
+			<-release
+
+			return nil
+		},
+		Serve: func() error { return nil },
+		Drain: func(ctx context.Context) error {
+			drainCtx <- ctx
+
+			return nil
+		},
+		Close: func() error { return nil },
+	})
+
+	started := make(chan error, 1)
+
+	go func() { started <- s.Start(t.Context()) }()
+
+	<-listening
+
+	ctx, cancel := context.WithCancel(context.WithValue(t.Context(), ctxKey{}, "shutdown"))
+	cancel()
+
+	require.ErrorIs(t, s.Shutdown(ctx), context.Canceled)
+	close(release)
+
+	require.ErrorIs(t, <-started, lifecycle.ErrClosed)
+	assert.Nil(t, (<-drainCtx).Value(ctxKey{}), "the stop began after Shutdown returned")
+}
+
+// A drain keeps the values of the Shutdown that began it, but once it is cut
+// off at the deadline, that Shutdown returns, and the end of the drain is
+// logged without them.
+func TestServer_CutOffDrainLogsWithoutShutdownValues(t *testing.T) {
+	t.Parallel()
+
+	rec := newCtxRecorder()
+	drainCtx := make(chan context.Context, 1)
+	s := lifecycle.NewServer(lifecycle.ServerFuncs{
+		Serve: func() error { return nil },
+		Drain: func(ctx context.Context) error {
+			drainCtx <- ctx
+
+			<-ctx.Done()
+
+			return ctx.Err()
+		},
+		Close:  func() error { return nil },
+		Logger: slog.New(rec),
+	})
+
+	ctx, cancel := context.WithTimeout(context.WithValue(t.Context(), ctxKey{}, "shutdown"), 20*time.Millisecond)
+	defer cancel()
+
+	require.ErrorIs(t, s.Shutdown(ctx), context.DeadlineExceeded)
+
+	assert.Equal(t, "shutdown", (<-drainCtx).Value(ctxKey{}), "Drain keeps the values of the stop's ctx")
+
+	v, ok := rec.value("server draining")
+	require.True(t, ok)
+	assert.Equal(t, "shutdown", v)
+
+	require.Eventually(t, func() bool {
+		_, ok := rec.value("server stopped")
+
+		return ok
+	}, 2*time.Second, time.Millisecond)
+
+	v, _ = rec.value("server stopped")
+	assert.Nil(t, v, "the cut-off drain ends after Shutdown returned")
+}

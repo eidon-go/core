@@ -102,6 +102,12 @@ The rules below are what the adapters implement; a hand-written component follow
 - `Shutdown(ctx)`: graceful when possible, force-close when `ctx` is done, without blocking on
   I/O with peers afterwards; safe without `Start` or `Run` and after a failed `Start`;
   idempotent (a repeated call returns `nil`).
+- The `ctx` of `Start` and `Shutdown` is valid only during the call: its values (a trace span of
+  the startup or shutdown, log attributes) end with it. Work that outlives the call — a reconnect
+  loop, a library's background dials (`pgxpool.NewWithConfig` keeps its ctx for them), a close
+  that finishes after `Shutdown` returned — gets `context.Background()` or `Releaser.Context()`.
+  `context.WithoutCancel(ctx)` is not enough: it keeps the values. Check whether a library
+  constructor that takes a ctx keeps it.
 - `Healthcheck(ctx)`: readiness only, cheap (cached state or a bounded ping), honors `ctx`.
   Readiness in `app.App` is opt-in (`app.WithReadiness()`), because one failing check takes every
   instance out of the load balancer. The README says when to register the component with it:
