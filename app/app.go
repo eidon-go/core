@@ -89,6 +89,8 @@ type App struct {
 	shutdownDelay      time.Duration
 	healthcheckTimeout time.Duration
 	observers          []func(context.Context, Event)
+	startHooks         []hookFunc
+	shutdownHooks      []func(context.Context, error) (context.Context, func(error))
 
 	state atomic.Int32 // a state
 
@@ -301,23 +303,26 @@ func (a *App) Run(ctx context.Context) error {
 	logger := a.Logger()
 	logger.InfoContext(ctx, "app starting", slog.Int("components", len(components)))
 
-	startErr := a.start(ctx, components)
+	endStart, startErr := a.start(ctx, components)
 
 	if ctx.Err() != nil {
 		// Stopped by ctx or a signal during startup: a clean stop, whatever
 		// the starters returned.
-		logger.InfoContext(ctx, "app stopped during startup", slog.Any("cause", context.Cause(ctx)))
+		cause := context.Cause(ctx)
+		endStart(cause)
+		logger.InfoContext(ctx, "app stopped during startup", slog.Any("cause", cause))
 
-		return a.shutdown(ctx, components, nil)
+		return a.stopNow(ctx, components, cause)
 	}
 
 	if startErr != nil {
+		endStart(startErr)
 		logger.ErrorContext(ctx, "app startup failed", slog.Any("err", startErr))
 
-		return errors.Join(startErr, a.shutdown(ctx, components, nil))
+		return errors.Join(startErr, a.stopNow(ctx, components, startErr))
 	}
 
-	return a.runAndShutdown(ctx, components)
+	return a.runAndShutdown(ctx, components, endStart)
 }
 
 // Logger returns the logger set with WithLogger, or slog.Default().
@@ -344,33 +349,53 @@ func (a *App) begin() ([]lifecycle.Resource, error) {
 	return slices.Clone(a.components), nil
 }
 
-// notifyContext layers the configured signals on top of ctx. After the first
-// signal it restores the default behavior, so a second signal kills the
-// process even if shutdown hangs. When shutdown is started by cancelling ctx
-// instead, signals stay handled (a SIGTERM during that shutdown does not kill
-// the process).
+// stopNow shuts every component down after the startup ended early: no
+// runner was started, so there is no shutdown delay.
+func (a *App) stopNow(ctx context.Context, components []lifecycle.Resource, cause error) error {
+	stop := a.beginStop(ctx, cause, 0)
+	err := a.shutdown(ctx, components, nil, stop)
+	stop.end(err)
+
+	return err
+}
+
+// notifyContext layers the configured signals on top of ctx: the first one
+// cancels it with a *SignalError cause and restores the default behavior, so
+// a second signal kills the process even if shutdown hangs. When shutdown is
+// started by cancelling ctx instead, signals stay handled (a SIGTERM during
+// that shutdown does not kill the process).
 func (a *App) notifyContext(ctx context.Context) (context.Context, func()) {
 	sigs := a.signals
 	if !a.signalsSet {
 		sigs = []os.Signal{os.Interrupt, syscall.SIGTERM}
 	}
 
-	// signal.NotifyContext without signals would relay every signal
-	// (including SIGURG used by the runtime), so "no signals" must skip it.
+	// signal.Notify without signals would relay every signal (including
+	// SIGURG used by the runtime), so "no signals" must skip it.
 	if len(sigs) == 0 {
 		return ctx, func() {}
 	}
 
-	sigCtx, stop := signal.NotifyContext(ctx, sigs...)
-	unregister := context.AfterFunc(sigCtx, func() {
-		if ctx.Err() == nil { // done because of a signal, not because of ctx
-			stop()
+	sigCtx, cancel := context.WithCancelCause(ctx)
+	received := make(chan os.Signal, 1)
+	signal.Notify(received, sigs...)
+
+	done := make(chan struct{})
+
+	go func() {
+		select {
+		case sig := <-received:
+			signal.Stop(received)
+			cancel(&SignalError{Signal: sig})
+		case <-sigCtx.Done(): // ctx cancelled: keep catching signals until stop
+		case <-done:
 		}
-	})
+	}()
 
 	return sigCtx, func() {
-		unregister()
-		stop()
+		close(done)
+		signal.Stop(received)
+		cancel(nil)
 	}
 }
 
@@ -378,12 +403,26 @@ func (a *App) notifyContext(ctx context.Context) (context.Context, func()) {
 // first failure or when ctx is done. Whatever it returns, every component is
 // shut down afterwards: any of them may hold resources from construction on,
 // and the one that failed may hold some from its partial Start.
-func (a *App) start(ctx context.Context, components []lifecycle.Resource) error {
-	if a.startTimeout > 0 {
-		var cancel context.CancelFunc
+//
+// The start hooks wrap the phase. start returns its end, which the caller
+// calls exactly once with the outcome of the startup: it cancels the ctx
+// every Start got and ends the hooks.
+func (a *App) start(ctx context.Context, components []lifecycle.Resource) (func(error), error) {
+	var (
+		base   context.Context
+		cancel context.CancelFunc
+	)
 
-		ctx, cancel = context.WithTimeout(ctx, a.startTimeout)
-		defer cancel()
+	if a.startTimeout > 0 {
+		base, cancel = context.WithTimeout(ctx, a.startTimeout)
+	} else {
+		base, cancel = context.WithCancel(ctx)
+	}
+
+	phaseCtx, endHooks := a.enterHooks(base, "start", a.startHooks)
+	end := func(err error) {
+		cancel()
+		endHooks(err)
 	}
 
 	for _, c := range components {
@@ -392,19 +431,19 @@ func (a *App) start(ctx context.Context, components []lifecycle.Resource) error 
 			continue
 		}
 
-		err := ctx.Err()
+		err := base.Err()
 		if err == nil {
 			begin := time.Now()
-			err = s.Start(ctx)
-			a.observe(ctx, PhaseStart, c, time.Since(begin), err)
+			err = s.Start(phaseCtx)
+			a.observe(phaseCtx, PhaseStart, c, time.Since(begin), err)
 		}
 
 		if err != nil {
-			return fmt.Errorf("start %s: %w", lifecycle.NameOf(c), err)
+			return end, fmt.Errorf("start %s: %w", lifecycle.NameOf(c), err)
 		}
 	}
 
-	return nil
+	return end, nil
 }
 
 type runResult struct {
@@ -415,7 +454,7 @@ type runResult struct {
 
 // runAndShutdown runs every Runner until ctx is done or one of them returns,
 // then shuts everything down.
-func (a *App) runAndShutdown(ctx context.Context, components []lifecycle.Resource) error {
+func (a *App) runAndShutdown(ctx context.Context, components []lifecycle.Resource, endStart func(error)) error {
 	logger := a.Logger()
 
 	// Runners keep running until shutdown actually starts — after the
@@ -427,15 +466,26 @@ func (a *App) runAndShutdown(ctx context.Context, components []lifecycle.Resourc
 
 	a.state.Store(int32(stateRunning))
 	logger.InfoContext(ctx, "app running", slog.Int("runners", len(wait.runners)))
+	endStart(nil)
 
-	var cause error
+	var (
+		cause error // what Run returns besides the shutdown errors
+		late  error // a runner that failed during the shutdown delay
+		stop  *stopping
+	)
 
 	// With no runners, results never receives: the app runs until ctx is done.
 	select {
 	case <-ctx.Done():
 		a.state.Store(int32(stateStopping))
-		logger.InfoContext(ctx, "app stopping", slog.Any("cause", context.Cause(ctx)))
-		cause = a.drainDelay(ctx, wait)
+
+		begin := time.Now()
+		trigger := context.Cause(ctx)
+		logger.InfoContext(ctx, "app stopping", slog.Any("cause", trigger))
+
+		stop = a.beginStop(ctx, trigger, a.shutdownDelay)
+		late = a.drainDelay(ctx, wait, begin)
+		cause = late
 	case res := <-wait.results:
 		a.state.Store(int32(stateStopping))
 
@@ -445,11 +495,21 @@ func (a *App) runAndShutdown(ctx context.Context, components []lifecycle.Resourc
 		cause = runErr(res, ctx.Err() == nil)
 		logger.Log(ctx, levelFor(cause), "app stopping: runner stopped",
 			slog.String("component", lifecycle.NameOf(res.runner)), slog.Any("err", cause))
+
+		trigger := cause
+		if trigger == nil {
+			trigger = context.Cause(ctx)
+		}
+
+		stop = a.beginStop(ctx, trigger, 0)
 	}
 
 	cancelRun()
 
-	return errors.Join(cause, a.shutdown(ctx, components, wait))
+	err := a.shutdown(ctx, components, wait, stop)
+	stop.end(errors.Join(late, err))
+
+	return errors.Join(cause, err)
 }
 
 // startRunners runs every Runner among components in its own goroutine and
@@ -503,17 +563,17 @@ func levelFor(err error) slog.Level {
 	return slog.LevelInfo
 }
 
-// drainDelay waits for the shutdown delay, if any, while readiness already
-// fails and runners keep serving. A runner that returns during the delay
-// ends it; its error, if any, is returned.
-func (a *App) drainDelay(ctx context.Context, wait *runWait) error {
+// drainDelay waits until the shutdown delay, if any, counted from begin, has
+// passed, while readiness already fails and runners keep serving. A runner
+// that returns during the delay ends it; its error, if any, is returned.
+func (a *App) drainDelay(ctx context.Context, wait *runWait, begin time.Time) error {
 	if a.shutdownDelay <= 0 {
 		return nil
 	}
 
 	a.Logger().InfoContext(ctx, "app draining before shutdown", slog.Duration("delay", a.shutdownDelay))
 
-	timer := time.NewTimer(a.shutdownDelay)
+	timer := time.NewTimer(max(a.shutdownDelay-time.Since(begin), 0))
 	defer timer.Stop()
 
 	select {
