@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -13,6 +15,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/metric"
+	"go.opentelemetry.io/otel/metric/embedded"
 	"go.opentelemetry.io/otel/metric/noop"
 	"go.opentelemetry.io/otel/trace"
 	tracenoop "go.opentelemetry.io/otel/trace/noop"
@@ -183,6 +186,60 @@ func TestNew_StartCreatesPool(t *testing.T) {
 	require.ErrorIs(t, err, corepgx.ErrClosed)
 	require.ErrorIs(t, db.Healthcheck(t.Context()), corepgx.ErrClosed)
 	require.Error(t, sqlDB.PingContext(t.Context()), "the *sql.DB is closed with the pool")
+}
+
+// countingMeterProvider counts the callbacks registered through its meters
+// and not unregistered yet.
+type countingMeterProvider struct {
+	noop.MeterProvider
+
+	live atomic.Int64
+}
+
+func (p *countingMeterProvider) Meter(string, ...metric.MeterOption) metric.Meter {
+	return countingMeter{provider: p}
+}
+
+type countingMeter struct {
+	noop.Meter
+
+	provider *countingMeterProvider
+}
+
+func (m countingMeter) RegisterCallback(metric.Callback, ...metric.Observable) (metric.Registration, error) {
+	m.provider.live.Add(1)
+
+	return &countingRegistration{provider: m.provider}, nil
+}
+
+type countingRegistration struct {
+	embedded.Registration
+
+	provider *countingMeterProvider
+	once     sync.Once
+}
+
+func (r *countingRegistration) Unregister() error {
+	r.once.Do(func() { r.provider.live.Add(-1) })
+
+	return nil
+}
+
+// The pool stats otelpgx registers in Start are unregistered in Shutdown, so
+// that the MeterProvider stops reading the closed pool.
+func TestNew_ShutdownUnregistersPoolStats(t *testing.T) {
+	t.Parallel()
+
+	mp := &countingMeterProvider{}
+	db, err := corepgx.New(unreachable(), corepgx.WithConnectRetry(retry.Policy{MaxAttempts: 1}),
+		corepgx.WithMeterProvider(mp))
+	require.NoError(t, err)
+
+	require.Error(t, db.Start(t.Context()), "nothing listens on port 1")
+	require.Positive(t, mp.live.Load(), "Start registers the pool stats")
+
+	require.NoError(t, db.Shutdown(t.Context()))
+	assert.Zero(t, mp.live.Load(), "Shutdown unregisters them")
 }
 
 func TestNew_ShutdownEndsStart(t *testing.T) {
