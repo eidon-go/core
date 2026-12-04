@@ -108,6 +108,27 @@ with `WithHTTPServer(func(s *http.Server) { s.RegisterOnShutdown(...) })`.
 
 Probe requests bypass the handler and its middleware (authentication) and are not traced.
 
+## Log scope
+
+Every request runs in a [`logscope`](../../logscope/README.md) scope, opened before the handler and
+its middleware. A middleware that learns something every line of the request should carry adds it
+with `logscope.Add`, and the middleware around it logs it after the call: an authentication
+middleware adds the user, and the access log line and `middleware.Recover`'s panic line carry it.
+This needs a logger built on `logscope.Handler`:
+
+```go
+logger := slog.New(logscope.Handler(slog.NewJSONHandler(os.Stdout, nil)))
+
+func auth(next http.Handler) http.Handler {
+    return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+        logscope.Add(r.Context(), slog.String("user.id", userID(r)))
+        next.ServeHTTP(w, r)
+    })
+}
+```
+
+Probe requests (`WithProbes`) are answered before the scope is opened.
+
 ## Middleware
 
 `middleware.Recover(logger)` recovers a panic, logs it with the stack trace and answers 500 if the
