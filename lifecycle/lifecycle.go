@@ -66,6 +66,16 @@
 // not block on I/O with peers (a graceful TLS close, a flush to a slow
 // consumer).
 //
+// The ctx of Start and of Shutdown belongs to that call: its values (a trace
+// span of the startup, request-scoped log attributes) are valid only while
+// the call runs. A component must not keep that ctx, or a context derived
+// from it, for work that outlives the call — a reconnect loop, a pool's
+// background dials, a release that finishes after Shutdown has returned.
+// Such work gets a context of its own (context.Background, or
+// Releaser.Context for a stop signal); context.WithoutCancel is not enough,
+// because it keeps the values. Work started during the call and cut off by
+// its cancellation may still take a moment to return.
+//
 // Healthcheck and Name may be called at any time, concurrently with each
 // other and with Start, Run and Shutdown.
 package lifecycle
@@ -83,6 +93,9 @@ type Resource interface {
 	// app.App calls it at most once, but Shutdown must be idempotent: a
 	// repeated call (from Group, tests or cleanup code) returns nil once the
 	// first one has released everything.
+	//
+	// ctx is valid only during the call: a release that continues after
+	// Shutdown has returned (an abandoned close) must not use it.
 	Shutdown(ctx context.Context) error
 }
 
@@ -97,7 +110,10 @@ type Resource interface {
 // acquired: Shutdown does, and must cope with that state.
 type Starter interface {
 	// Start performs startup work. It must honor ctx: ctx is cancelled on a
-	// shutdown signal or when the start timeout of app.App expires.
+	// shutdown signal or when the start timeout of app.App expires. ctx is
+	// valid only during the call: background work launched by Start uses a
+	// context of its own, not ctx or a context derived from it (see the
+	// package documentation).
 	Start(ctx context.Context) error
 }
 
