@@ -303,7 +303,12 @@ func (a *App) Run(ctx context.Context) error {
 	logger := a.Logger()
 	logger.InfoContext(ctx, "app starting", slog.Int("components", len(components)))
 
-	endStart, startErr := a.start(ctx, components)
+	// The start phase ends with endStart, which cancels startCtx; the defer
+	// is a safety net on every path.
+	startCtx, cancelStart := a.startContext(ctx)
+	defer cancelStart()
+
+	endStart, startErr := a.start(startCtx, cancelStart, components)
 
 	if ctx.Err() != nil {
 		// Stopped by ctx or a signal during startup: a clean stop, whatever
@@ -404,21 +409,13 @@ func (a *App) notifyContext(ctx context.Context) (context.Context, func()) {
 // shut down afterwards: any of them may hold resources from construction on,
 // and the one that failed may hold some from its partial Start.
 //
-// The start hooks wrap the phase. start returns its end, which the caller
-// calls exactly once with the outcome of the startup: it cancels the ctx
-// every Start got and ends the hooks.
-func (a *App) start(ctx context.Context, components []lifecycle.Resource) (func(error), error) {
-	var (
-		base   context.Context
-		cancel context.CancelFunc
-	)
-
-	if a.startTimeout > 0 {
-		base, cancel = context.WithTimeout(ctx, a.startTimeout)
-	} else {
-		base, cancel = context.WithCancel(ctx)
-	}
-
+// base is the ctx of the phase (see startContext) and cancel cancels it. The
+// start hooks wrap the phase. start returns its end, which the caller calls
+// exactly once with the outcome of the startup: it cancels the ctx every
+// Start got and ends the hooks.
+func (a *App) start(
+	base context.Context, cancel context.CancelFunc, components []lifecycle.Resource,
+) (func(error), error) {
 	phaseCtx, endHooks := a.enterHooks(base, "start", a.startHooks)
 	end := func(err error) {
 		cancel()
@@ -444,6 +441,17 @@ func (a *App) start(ctx context.Context, components []lifecycle.Resource) (func(
 	}
 
 	return end, nil
+}
+
+// startContext returns the ctx of the start phase: ctx bounded by the start
+// timeout, if any. It is cancelled when the phase ends, which is after
+// startContext returns (once the app is running), so the caller owns cancel.
+func (a *App) startContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if a.startTimeout > 0 {
+		return context.WithTimeout(ctx, a.startTimeout)
+	}
+
+	return context.WithCancel(ctx)
 }
 
 type runResult struct {
