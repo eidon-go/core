@@ -46,8 +46,9 @@ type DB struct {
 	scanner Scanner
 	core    *txcore.Core[pgxv5.Tx]
 
-	poolCfg *pgxpool.Config // New only: the pool is created in Start
-	stats   []otelpgx.StatsOption
+	poolCfg       *pgxpool.Config // New only: the pool is created in Start
+	stats         []otelpgx.StatsOption
+	statsProvider *statsMeterProvider // New only: unregisters the pool stats
 
 	mu     sync.Mutex
 	pool   PoolIface     // nil before Start
@@ -88,7 +89,8 @@ func New(cfg Config, opts ...Option) (*DB, error) {
 
 	d := newDB(o, nil)
 	d.poolCfg = poolCfg
-	d.stats = []otelpgx.StatsOption{otelpgx.WithStatsMeterProvider(o.meterProvider)}
+	d.statsProvider = newStatsMeterProvider(o.meterProvider)
+	d.stats = []otelpgx.StatsOption{otelpgx.WithStatsMeterProvider(d.statsProvider)}
 
 	if o.name != DefaultName { // otherwise otelpgx names the pool host:port/database
 		d.stats = append(d.stats, otelpgx.WithStatsAttributes(semconv.DBClientConnectionPoolName(o.name)))
@@ -232,7 +234,7 @@ func (d *DB) Name() string { return d.name }
 // retried with the WithConnectRetry policy; Shutdown ends the retries. It
 // returns ErrClosed after Shutdown. Implements lifecycle.Starter.
 func (d *DB) Start(ctx context.Context) error {
-	pool, err := d.create(ctx)
+	pool, err := d.create() //nolint:contextcheck // the pool outlives Start and must not keep its ctx
 	if err != nil {
 		return err
 	}
@@ -280,7 +282,7 @@ func (d *DB) Healthcheck(ctx context.Context) error {
 }
 
 // create creates the pool of a DB from New on the first Start.
-func (d *DB) create(ctx context.Context) (PoolIface, error) {
+func (d *DB) create() (PoolIface, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
@@ -293,8 +295,9 @@ func (d *DB) create(ctx context.Context) (PoolIface, error) {
 	}
 
 	// pgxpool keeps this ctx for the background goroutine that opens
-	// MinConns: a start ctx cancelled after startup must not cut it short.
-	pool, err := pgxpool.NewWithConfig(context.WithoutCancel(ctx), d.poolCfg)
+	// MinConns, which outlives Start: it gets neither the cancellation nor
+	// the values (a span of the startup) of the start ctx.
+	pool, err := pgxpool.NewWithConfig(context.Background(), d.poolCfg)
 	if err != nil {
 		return nil, fmt.Errorf("sql/pgx: create pool: %w", err)
 	}
@@ -302,7 +305,7 @@ func (d *DB) create(ctx context.Context) (PoolIface, error) {
 	if err := otelpgx.RecordStats(pool, d.stats...); err != nil {
 		pool.Close()
 
-		return nil, fmt.Errorf("sql/pgx: record pool stats: %w", err)
+		return nil, errors.Join(fmt.Errorf("sql/pgx: record pool stats: %w", err), d.statsProvider.unregister())
 	}
 
 	d.pool, d.real = pool, pool
@@ -317,17 +320,22 @@ func (d *DB) close() error {
 	pool, sqlDB := d.pool, d.sqlDB
 	d.mu.Unlock()
 
-	var err error
+	var errs []error
+
+	// Before the pool is closed, so that no collection reads a closed pool.
+	if d.statsProvider != nil {
+		errs = append(errs, d.statsProvider.unregister())
+	}
 
 	if sqlDB != nil {
-		err = sqlDB.Close()
+		errs = append(errs, sqlDB.Close())
 	}
 
 	if pool != nil {
 		pool.Close()
 	}
 
-	return err //nolint:wrapcheck // Shutdown wraps
+	return errors.Join(errs...)
 }
 
 // dbtx returns the pool, or a stand-in that fails with ErrNotStarted.
