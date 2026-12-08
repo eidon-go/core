@@ -181,7 +181,7 @@ orchestrator the service is ready, deregister from service discovery as the shut
   start hooks' `end`. To tell the delay from the component shutdown inside the phase, App logs
   `app draining before shutdown` when the delay begins and `app drain done, stopping components`
   (with `drained`) when it has run to its end — not when a runner ends it early — both with the
-  hooks' ctx, so a log bridge puts them on the shutdown span.
+  hooks' ctx (Run's ctx without hooks), so a log bridge puts them on the shutdown span.
 - **The shutdown `cause`** (never nil): a signal → `*SignalError`; `Run`'s ctx cancelled →
   `context.Cause(ctx)`; a runner returned → `run <name>: <err>` or `ErrRunnerStopped`; the startup
   failed → `start <name>: <err>`. A ctx done during startup wins over a start error.
