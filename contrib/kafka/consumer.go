@@ -230,30 +230,104 @@ func (c *Consumer) Resume() {
 // ones an ErrorActionPause paused: kgo keeps a pause across rebalances, so a
 // partition assigned back later would stay paused, and Healthcheck would
 // report partitions this member no longer owns.
+//
+// A revoked partition the group has no commit for gets its first unhandled
+// offset committed (see markUnhandled), so that its next owner reads the
+// records this member fetched and did not finish.
 func (c *Consumer) onRevoked(ctx context.Context, client *kgo.Client, revoked map[string][]int32) {
-	c.stopPartitions(ctx, client, revoked)
+	unhandled := markUnhandled(client, c.stopPartitions(ctx, client, revoked))
 
 	if err := client.CommitMarkedOffsets(ctx); err != nil {
-		c.logger.WarnContext(ctx, "kafka commit on revoke failed", slog.Any("error", err))
+		attrs := []any{slog.Any("error", err)}
+		if len(unhandled) > 0 {
+			// Their next owner starts at ConsumerConfig.Offset.
+			attrs = append(attrs, slog.Any("no_commit_start_at_offset", partitionsOf(unhandled)))
+		}
+
+		c.logger.WarnContext(ctx, "kafka commit on revoke failed", attrs...)
+	} else {
+		for topic, partitions := range unhandled {
+			for partition, offset := range partitions {
+				c.logger.InfoContext(ctx,
+					"kafka revoke committed the first unhandled offset of a partition with no commit",
+					slog.String("topic", topic), slog.Int("partition", int(partition)),
+					slog.Int64("offset", offset.Offset))
+			}
+		}
 	}
 
 	c.resumePaused(client, revoked)
 }
 
+// markUnhandled marks for commit the first unhandled offsets of the revoked
+// partitions the group has no commit for, and returns them. Without a commit
+// the next owner would start at ConsumerConfig.Offset, and OffsetNewest
+// skips the records this member fetched and did not handle. A partition with
+// a commit keeps it: its next owner reads those records again from there,
+// and a mark never moves backwards anyway (franz-go ignores a mark below the
+// current one).
+func markUnhandled(
+	client *kgo.Client,
+	unhandled map[string]map[int32]kgo.EpochOffset,
+) map[string]map[int32]kgo.EpochOffset {
+	if len(unhandled) == 0 {
+		return nil
+	}
+
+	committed := client.CommittedOffsets()
+
+	for topic, partitions := range unhandled {
+		for partition := range partitions {
+			if _, ok := committed[topic][partition]; ok {
+				delete(partitions, partition)
+			}
+		}
+
+		if len(partitions) == 0 {
+			delete(unhandled, topic)
+		}
+	}
+
+	client.MarkCommitOffsets(unhandled)
+
+	return unhandled
+}
+
+// partitionsOf returns the partitions of offsets.
+func partitionsOf(offsets map[string]map[int32]kgo.EpochOffset) map[string][]int32 {
+	out := make(map[string][]int32, len(offsets))
+
+	for topic, partitions := range offsets {
+		for partition := range partitions {
+			out[topic] = append(out[topic], partition)
+		}
+	}
+
+	return out
+}
+
 // onLost handles partitions lost to a fatal group error (the member was
 // kicked out of the group, its session expired): like onRevoked, without
-// the commit — another member may own them already. kgo's default does
+// any commit, of the handled messages or of the first unhandled offsets —
+// another member may own them already. kgo's default does
 // nothing, so the workers of the lost partitions would go on.
 func (c *Consumer) onLost(ctx context.Context, client *kgo.Client, lost map[string][]int32) {
 	c.stopPartitions(ctx, client, lost)
 	c.resumePaused(client, lost)
 }
 
-// stopPartitions stops the workers of partitions, if a loop runs.
-func (c *Consumer) stopPartitions(ctx context.Context, client *kgo.Client, partitions map[string][]int32) {
+// stopPartitions stops the workers of partitions, if a loop runs, and
+// returns their first unhandled offsets (see run.revoke).
+func (c *Consumer) stopPartitions(
+	ctx context.Context,
+	client *kgo.Client,
+	partitions map[string][]int32,
+) map[string]map[int32]kgo.EpochOffset {
 	if r := c.currentRun(); r != nil {
-		r.revoke(ctx, partitions, rebalanceTimeout(client))
+		return r.revoke(ctx, partitions, rebalanceTimeout(client))
 	}
+
+	return nil
 }
 
 // resumePaused resumes the partitions among partitions that an

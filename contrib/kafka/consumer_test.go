@@ -1099,3 +1099,349 @@ func (l *logRecorder) count(msg string) int {
 
 	return n
 }
+
+const unhandledCommitLog = "kafka revoke committed the first unhandled offset of a partition with no commit"
+
+// groupOpts are a fast heartbeat, so that the first member learns of a
+// rebalance at once, and no autocommit tick, so that only the revoke
+// commits (a tick could commit the SetOffsets of a pause meanwhile).
+func groupOpts(extra ...kgo.Opt) kafka.Option {
+	return kafka.WithKgoOpts(append([]kgo.Opt{
+		kgo.HeartbeatInterval(100 * time.Millisecond), kgo.AutoCommitInterval(time.Hour),
+	}, extra...)...)
+}
+
+// rebalanceOpts are groupOpts with an eager balancer, so that a second
+// member joining revokes every partition.
+func rebalanceOpts() kafka.Option {
+	return groupOpts(kgo.Balancers(kgo.RangeBalancer()))
+}
+
+// waitForever is a transient policy whose wait only a stop or a revoke ends.
+func waitForever() kafka.Option {
+	return kafka.WithTransientPolicy(retry.Policy{MaxAttempts: retry.Forever, InitialDelay: time.Hour})
+}
+
+// With OffsetNewest, a record the first member fetched and did not finish —
+// paused, or waiting on a transient error — is handled by the partition's
+// next owner after a revoke, although the partition had no commit: the
+// revoke commits its offset. Whichever member the partition goes to, it
+// starts from that record and not at the end of the log.
+func TestConsumer_RevokeCommitsTheFirstUnhandledOffsetWithoutACommit(t *testing.T) {
+	t.Parallel()
+
+	pause := func(context.Context, *kafka.Message, error) kafka.ErrorAction { return kafka.ErrorActionPause }
+
+	tests := []struct {
+		name    string
+		onError kafka.ErrorHandler
+		fail    error
+		opts    []kafka.Option
+	}{
+		{name: "paused", onError: pause, fail: errors.New("invalid")},
+		{
+			name:    "transient wait",
+			onError: kafka.StopOnFailure,
+			fail:    consume.Transient(errors.New("db down")),
+			opts:    []kafka.Option{waitForever()},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			brokers := newCluster(t, testTopic)
+			cfg := consumerConfig(brokers)
+			cfg.Offset = kafka.OffsetNewest
+
+			var (
+				first atomic.Pointer[string]
+				fixed atomic.Bool
+			)
+
+			entered := make(chan struct{})
+			rec := newRecorder()
+			rec.seen = make(chan string, 1000) // every record produced below is handled in the end
+			rec.handle = func(_ context.Context, msg *kafka.Message, _ int) error {
+				v := string(msg.Value)
+				if first.CompareAndSwap(nil, &v) {
+					close(entered)
+				}
+
+				if v == *first.Load() && !fixed.Load() {
+					return tt.fail
+				}
+
+				return nil
+			}
+
+			opts := append([]kafka.Option{rebalanceOpts()}, tt.opts...)
+			logs := &logRecorder{}
+
+			_, stopFirst := startConsumerOnError(t, cfg, rec, tt.onError,
+				append(opts, kafka.WithLogger(slog.New(logs)))...)
+			produceUntil(t, brokers, 0, "a", entered)
+
+			fixed.Store(true)
+
+			_, stopSecond := startConsumerOnError(t, cfg, rec, tt.onError, opts...)
+
+			rec.waitSeen(t, *first.Load())
+			require.NoError(t, stopSecond())
+			require.NoError(t, stopFirst())
+
+			assert.Equal(t, 2, rec.callsOf(*first.Load()), "handled again by the next owner")
+			assert.Positive(t, logs.count(unhandledCommitLog))
+		})
+	}
+}
+
+// A partition with a commit keeps it: the revoke commits no unhandled
+// offset, and the next owner reads the unfinished record again from the
+// commit.
+func TestConsumer_RevokeKeepsAnEarlierCommit(t *testing.T) {
+	t.Parallel()
+
+	brokers := newCluster(t, testTopic)
+	produce(t, brokers, testTopic, "a")
+
+	setup := newRecorder()
+	_, stopSetup := startConsumer(t, consumerConfig(brokers), setup)
+	setup.waitSeen(t, "a")
+	require.NoError(t, stopSetup()) // commits after "a"
+
+	produce(t, brokers, testTopic, "b")
+
+	cfg := consumerConfig(brokers)
+	cfg.Offset = kafka.OffsetNewest
+
+	var fixed atomic.Bool
+
+	entered := make(chan struct{})
+	rec := newRecorder()
+	rec.handle = func(_ context.Context, msg *kafka.Message, call int) error {
+		if string(msg.Value) == "b" && call == 1 {
+			close(entered)
+		}
+
+		if string(msg.Value) == "b" && !fixed.Load() {
+			return consume.Transient(errors.New("db down"))
+		}
+
+		return nil
+	}
+
+	opts := []kafka.Option{rebalanceOpts(), waitForever()}
+	logs := &logRecorder{}
+
+	_, stopFirst := startConsumer(t, cfg, rec, append(opts, kafka.WithLogger(slog.New(logs)))...)
+	receive(t, entered)
+
+	fixed.Store(true)
+
+	_, stopSecond := startConsumer(t, cfg, rec, opts...)
+
+	rec.waitSeen(t, "b")
+	require.NoError(t, stopSecond())
+	require.NoError(t, stopFirst())
+
+	assert.Zero(t, rec.callsOf("a"), "started from the commit")
+	assert.Equal(t, 2, rec.callsOf("b"), "handled again by the next owner")
+	assert.Zero(t, logs.count(unhandledCommitLog))
+}
+
+// A lost partition commits nothing, also no unhandled offset: another member
+// may own it already. With OffsetNewest and no commit, the next owner starts
+// at the end of the log.
+//
+// The commit of a member kicked out of the group fails anyway, so the record
+// would not be read again either way: what this test guards is the log
+// assertion, that onLost does not try to commit the unhandled offset.
+func TestConsumer_LostPartitionCommitsNoUnhandledOffset(t *testing.T) {
+	t.Parallel()
+
+	brokers := newCluster(t, testTopic)
+	cfg := consumerConfig(brokers)
+	cfg.Offset = kafka.OffsetNewest
+
+	var (
+		first   atomic.Pointer[string]
+		zSeen   atomic.Bool
+		entered = make(chan struct{})
+		gotZ    = make(chan struct{})
+	)
+
+	cancelled := make(chan struct{})
+	rec := newRecorder()
+	rec.seen = make(chan string, 1000)
+	rec.handle = func(ctx context.Context, msg *kafka.Message, _ int) error {
+		v := string(msg.Value)
+
+		switch {
+		case first.CompareAndSwap(nil, &v):
+			close(entered)
+			<-ctx.Done() // a handler that only the cancel of the lost partition ends
+			close(cancelled)
+
+			return ctx.Err()
+		case strings.HasPrefix(v, "z") && zSeen.CompareAndSwap(false, true):
+			close(gotZ)
+		}
+
+		return nil
+	}
+
+	// A heartbeat slower than the rebalance timeout: the first member is
+	// kicked out of the group and loses the partition.
+	opts := []kafka.Option{kafka.WithKgoOpts(kgo.Balancers(kgo.RangeBalancer()),
+		kgo.RebalanceTimeout(400*time.Millisecond), kgo.HeartbeatInterval(3*time.Second))}
+	logs := &logRecorder{}
+
+	_, stopFirst := startConsumer(t, cfg, rec, append(opts, kafka.WithLogger(slog.New(logs)))...)
+	produceUntil(t, brokers, 0, "a", entered)
+
+	_, stopSecond := startConsumer(t, cfg, rec, opts...)
+
+	receive(t, cancelled)
+	produceUntil(t, brokers, 0, "z", gotZ)
+	require.NoError(t, stopSecond())
+	require.NoError(t, stopFirst())
+
+	assert.Equal(t, 1, rec.callsOf(*first.Load()), "not read again: nothing was committed")
+	assert.Zero(t, logs.count(unhandledCommitLog))
+}
+
+// twoPartitionGroup returns a cluster whose testTopic has two partitions:
+// testGroup has a commit for partition 0 (after "c0") and none for
+// partition 1.
+func twoPartitionGroup(t *testing.T) []string {
+	t.Helper()
+
+	brokers := newPartitionedCluster(t, 2)
+	produceTo(t, brokers, 0, "c0")
+
+	setup := newRecorder()
+	_, stop := startConsumer(t, consumerConfig(brokers), setup)
+	setup.waitSeen(t, "c0")
+	require.NoError(t, stop())
+
+	return brokers
+}
+
+// firsts remembers the first record each of two partitions handed a handler.
+type firsts struct {
+	values  [2]atomic.Pointer[string]
+	entered [2]chan struct{}
+}
+
+func newFirsts() *firsts {
+	return &firsts{entered: [2]chan struct{}{make(chan struct{}), make(chan struct{})}}
+}
+
+// isFirst reports whether msg is the first record of its partition,
+// remembering it if none was seen yet.
+func (f *firsts) isFirst(msg *kafka.Message) bool {
+	v := string(msg.Value)
+	if f.values[msg.Partition].CompareAndSwap(nil, &v) {
+		close(f.entered[msg.Partition])
+	}
+
+	return *f.values[msg.Partition].Load() == v
+}
+
+func (f *firsts) of(partition int32) string { return *f.values[partition].Load() }
+
+// With the default cooperative balancer a second member joining takes one
+// of the first member's two partitions. Its first record, on which the first
+// member waits, is handled by the second member: partition 1, which had no
+// commit, gets the first unhandled offset committed; partition 0 keeps its
+// commit, which is that record's offset already.
+func TestConsumer_CooperativeRevokeCommitsTheFirstUnhandledOffset(t *testing.T) {
+	t.Parallel()
+
+	brokers := twoPartitionGroup(t)
+	cfg := consumerConfig(brokers)
+	cfg.Offset = kafka.OffsetNewest
+
+	f := newFirsts()
+	first := newRecorder() // waits on the first record of each partition until its revoke
+	first.seen = make(chan string, 1000)
+	first.handle = func(_ context.Context, msg *kafka.Message, _ int) error {
+		if f.isFirst(msg) {
+			return consume.Transient(errors.New("db down"))
+		}
+
+		return nil
+	}
+
+	logs := &logRecorder{}
+
+	_, stopFirst := startConsumer(t, cfg, first, groupOpts(), waitForever(), kafka.WithLogger(slog.New(logs)))
+	produceUntil(t, brokers, 0, "p0-", f.entered[0])
+	produceUntil(t, brokers, 1, "p1-", f.entered[1])
+
+	second := newRecorder()
+	second.seen = make(chan string, 1000)
+	_, stopSecond := startConsumer(t, cfg, second, groupOpts())
+
+	moved := receive(t, second.seen)
+	require.NoError(t, stopSecond())
+	require.NoError(t, stopFirst())
+
+	partition := int32(0)
+	if strings.HasPrefix(moved, "p1-") {
+		partition = 1
+	}
+
+	assert.Equal(t, f.of(partition), moved, "the next owner starts at the first unhandled record")
+	assert.Equal(
+		t,
+		int(partition),
+		logs.count(unhandledCommitLog),
+		"committed only for partition 1, which had no commit",
+	)
+}
+
+// An eager revoke of two partitions, one with a commit and one without,
+// commits the first unhandled offset of the one without only; the first
+// records of both are handled again by their next owners.
+func TestConsumer_RevokeCommitsOnlyThePartitionsWithoutACommit(t *testing.T) {
+	t.Parallel()
+
+	brokers := twoPartitionGroup(t)
+	cfg := consumerConfig(brokers)
+	cfg.Offset = kafka.OffsetNewest
+
+	var fixed atomic.Bool
+
+	f := newFirsts()
+	rec := newRecorder()
+	rec.seen = make(chan string, 1000)
+	rec.handle = func(_ context.Context, msg *kafka.Message, _ int) error {
+		if f.isFirst(msg) && !fixed.Load() {
+			return consume.Transient(errors.New("db down"))
+		}
+
+		return nil
+	}
+
+	opts := []kafka.Option{rebalanceOpts(), waitForever()}
+	logs := &logRecorder{}
+
+	_, stopFirst := startConsumer(t, cfg, rec, append(opts, kafka.WithLogger(slog.New(logs)))...)
+	produceUntil(t, brokers, 0, "p0-", f.entered[0])
+	produceUntil(t, brokers, 1, "p1-", f.entered[1])
+
+	fixed.Store(true)
+
+	_, stopSecond := startConsumer(t, cfg, rec, opts...)
+
+	rec.waitSeen(t, f.of(0), f.of(1))
+	require.NoError(t, stopSecond())
+	require.NoError(t, stopFirst())
+
+	assert.Equal(t, 2, rec.callsOf(f.of(0)), "handled again from the commit")
+	assert.Equal(t, 2, rec.callsOf(f.of(1)), "handled again from the committed first unhandled offset")
+	assert.Equal(t, 1, logs.count(unhandledCommitLog), "partition 0 keeps its commit")
+}
