@@ -157,6 +157,12 @@ func WithShutdownTimeout(d time.Duration) Option {
 // stop accepting it. Typical values are a few seconds, matching the readiness
 // probe period. The delay is skipped when shutdown is caused by a failing
 // runner. Default: no delay.
+//
+// App logs "app draining before shutdown" when the delay begins and "app
+// drain done, stopping components" when it has run to its end (not when a
+// runner returns during it), both with the ctx of the shutdown hooks
+// (WithShutdownHook) if there are any, so they carry the values the hooks put
+// there.
 func WithShutdownDelay(d time.Duration) Option {
 	return func(a *App) { a.shutdownDelay = d }
 }
@@ -498,7 +504,7 @@ func (a *App) runAndShutdown(ctx context.Context, components []lifecycle.Resourc
 		logger.InfoContext(ctx, "app stopping", slog.Any("cause", trigger))
 
 		stop = a.beginStop(ctx, trigger, a.shutdownDelay)
-		late = a.drainDelay(ctx, wait, begin)
+		late = a.drainDelay(stop.logCtx(ctx), wait, begin)
 		cause = late
 	case res := <-wait.results:
 		a.state.Store(int32(stateStopping))
@@ -580,18 +586,22 @@ func levelFor(err error) slog.Level {
 // drainDelay waits until the shutdown delay, if any, counted from begin, has
 // passed, while readiness already fails and runners keep serving. A runner
 // that returns during the delay ends it; its error, if any, is returned.
+// ctx is only for logging: the ctx of the shutdown phase.
 func (a *App) drainDelay(ctx context.Context, wait *runWait, begin time.Time) error {
 	if a.shutdownDelay <= 0 {
 		return nil
 	}
 
-	a.Logger().InfoContext(ctx, "app draining before shutdown", slog.Duration("delay", a.shutdownDelay))
+	logger := a.Logger()
+	logger.InfoContext(ctx, "app draining before shutdown", slog.Duration("delay", a.shutdownDelay))
 
 	timer := time.NewTimer(max(a.shutdownDelay-time.Since(begin), 0))
 	defer timer.Stop()
 
 	select {
 	case <-timer.C:
+		logger.InfoContext(ctx, "app drain done, stopping components", slog.Duration("drained", time.Since(begin)))
+
 		return nil
 	case res := <-wait.results:
 		wait.first = res.idx
