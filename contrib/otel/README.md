@@ -77,6 +77,7 @@ runs without a collector. `Validate` reports every invalid field at once; each e
 | `WithLogProcessor(sdklog.Processor)` | none | Another log destination; turns logs on |
 | `WithTracerProviderOptions(...sdktrace.TracerProviderOption)` | none | Sampler, span limits, ID generator |
 | `WithMeterProviderOptions(...sdkmetric.Option)` | none | Views (histogram buckets, dropped attributes), exemplar filter, cardinality limit |
+| `WithExponentialHistograms(maxSize int32)` | off (explicit buckets) | The OTLP exporter sends every histogram as a base-2 exponential histogram with at most `maxSize` buckets per sign (`0` = SDK default 160); see [Metrics cost](#metrics-cost) |
 | `WithLoggerProviderOptions(...sdklog.LoggerProviderOption)` | none | Attribute limits and the like |
 
 The `With*ProviderOptions` apply after the module's own, so they can override them —
@@ -91,6 +92,44 @@ so does `New` when it fails — the caller never has to clean them up.
 The built-in exporters speak OTLP over HTTP only, so there is one protocol to configure. For OTLP
 over gRPC, pass an `otlptracegrpc` (`otlpmetricgrpc`, `otlploggrpc`) exporter through
 `WithSpanProcessor(sdktrace.NewBatchSpanProcessor(exp))` and so on.
+
+## Metrics cost
+
+By default every histogram — your own and those of instrumentation libraries
+(`http.server.request.duration`, `rpc.server.call.duration`, `db.client.operation.duration`, …) — is
+an **explicit-bucket** histogram. A Prometheus-compatible backend stores it as one series per bucket
+plus `_count` and `_sum`: with the 15 default boundaries that is **17 series per label set**, so a
+duration labelled by method and status code easily reaches thousands of series per pod.
+
+`WithExponentialHistograms(maxSize)` sends base-2 exponential histograms instead. Mimir and Grafana
+Cloud ingest them as Prometheus native histograms: **one series per label set**, billed by populated
+buckets, with no bucket layout to choose per instrument (the SDK picks the scale that fits the
+observed range into `maxSize` buckets). Enable it when the backend accepts OTLP exponential
+histograms — Mimir / Grafana Cloud, Prometheus 2.40+ with native histograms on, most OTLP vendors.
+Leave it off for backends that do not (older Prometheus remote-write paths, some vendors).
+
+```go
+otel.New(cfg, otel.WithExponentialHistograms(0)) // 0 = 160 buckets per sign; 20–40 is usually plenty
+```
+
+Queries drop the `_bucket` suffix and the `le` label:
+
+```promql
+# explicit buckets
+histogram_quantile(0.95, sum by (method, le) (rate(rpc_server_call_duration_seconds_bucket[5m])))
+# native (exponential) histogram
+histogram_quantile(0.95, sum by (method) (rate(rpc_server_call_duration_seconds[5m])))
+```
+
+The option sets the OTLP exporter's default histogram aggregation (like
+`OTEL_EXPORTER_OTLP_METRICS_DEFAULT_HISTOGRAM_AGGREGATION=base2_exponential_bucket_histogram`, which
+it overrides); it is not a view. So a view from `WithMeterProviderOptions` that sets an
+`Aggregation` for one instrument still wins for that instrument, and a view that only renames it or
+drops attributes keeps the exponential histogram. (A catch-all histogram view would not work: in
+the SDK every matching view adds its own stream, so it would export a second stream next to yours.)
+Readers passed with `WithMetricReader` keep their own aggregation: configure them with
+`sdkmetric.WithAggregationSelector` or the exporter's own option. A negative `maxSize` makes `New`
+fail with `ErrInvalidConfig`.
 
 ## Behavior
 

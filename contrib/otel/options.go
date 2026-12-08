@@ -18,6 +18,13 @@ import (
 // unless WithName sets another one.
 const DefaultName = "otel"
 
+// The SDK defaults of a base-2 exponential histogram (the values that
+// OTEL_EXPORTER_OTLP_METRICS_DEFAULT_HISTOGRAM_AGGREGATION selects).
+const (
+	defaultExpHistogramMaxSize = 160
+	expHistogramMaxScale       = 20
+)
+
 // Option configures New.
 type Option func(*options)
 
@@ -33,6 +40,10 @@ type options struct {
 	traceOptions    []sdktrace.TracerProviderOption
 	metricOptions   []sdkmetric.Option
 	logOptions      []sdklog.LoggerProviderOption
+
+	// expHistograms is the bucket limit from WithExponentialHistograms; nil
+	// keeps explicit-bucket histograms.
+	expHistograms *int32
 }
 
 func newOptions(opts []Option) options {
@@ -146,6 +157,67 @@ func WithTracerProviderOptions(opts ...sdktrace.TracerProviderOption) Option {
 // WithMetricReader, not with sdkmetric.WithReader here. Repeated calls add up.
 func WithMeterProviderOptions(opts ...sdkmetric.Option) Option {
 	return func(o *options) { o.metricOptions = append(o.metricOptions, opts...) }
+}
+
+// WithExponentialHistograms exports every histogram that the OTLP exporter
+// (Config.Metrics) sends as a base-2 exponential histogram with at most
+// maxSize buckets per sign; 0 means the SDK default, 160. The scale starts at
+// the SDK maximum, 20, and the SDK lowers it as needed to fit maxSize. A
+// negative maxSize makes New fail with ErrInvalidConfig. Default:
+// explicit-bucket histograms, since some backends do not accept exponential
+// ones.
+//
+// It applies to histograms of the application and of instrumentation
+// libraries alike. It sets the exporter's default histogram aggregation, the
+// same as OTEL_EXPORTER_OTLP_METRICS_DEFAULT_HISTOGRAM_AGGREGATION=
+// base2_exponential_bucket_histogram but with a chosen maxSize, and takes
+// precedence over that variable. It is not a view: a view from
+// WithMeterProviderOptions that sets an Aggregation for an instrument still
+// wins for that instrument, and a view that only renames or filters
+// attributes keeps the exponential histogram. (Views in the SDK do not
+// override one another — every matching view adds its own stream — so a
+// catch-all histogram view would export a second stream next to a user view
+// instead of yielding to it.)
+//
+// Readers passed with WithMetricReader keep their own aggregation: configure
+// those with sdkmetric.WithAggregationSelector (or the exporter's equivalent
+// option).
+func WithExponentialHistograms(maxSize int32) Option {
+	return func(o *options) { o.expHistograms = &maxSize }
+}
+
+// histogramAggregation returns the aggregation selector of
+// WithExponentialHistograms, or nil when the option is not set.
+func (o *options) histogramAggregation() sdkmetric.AggregationSelector {
+	if o.expHistograms == nil {
+		return nil
+	}
+
+	agg := sdkmetric.AggregationBase2ExponentialHistogram{
+		MaxSize:  *o.expHistograms,
+		MaxScale: expHistogramMaxScale,
+		NoMinMax: false,
+	}
+	if agg.MaxSize == 0 {
+		agg.MaxSize = defaultExpHistogramMaxSize
+	}
+
+	return func(kind sdkmetric.InstrumentKind) sdkmetric.Aggregation {
+		if kind == sdkmetric.InstrumentKindHistogram {
+			return agg
+		}
+
+		return sdkmetric.DefaultAggregationSelector(kind)
+	}
+}
+
+// validate reports the option values that New rejects.
+func (o *options) validate() error {
+	if o.expHistograms != nil && *o.expHistograms < 0 {
+		return fmt.Errorf("%w: WithExponentialHistograms: maxSize %d is negative", ErrInvalidConfig, *o.expHistograms)
+	}
+
+	return nil
 }
 
 // WithLoggerProviderOptions passes options to the SDK logger provider:
