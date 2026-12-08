@@ -99,9 +99,7 @@ func New(cfg Config, opts ...Option) (*Client, error) {
 }
 
 func instrument(rdb goredis.UniversalClient, o *options, metricsDone chan struct{}) error {
-	tracing := append([]redisotel.TracingOption{redisotel.WithTracerProvider(o.tracerProvider)}, o.tracingOpts...)
-
-	if err := redisotel.InstrumentTracing(rdb, tracing...); err != nil {
+	if err := redisotel.InstrumentTracing(rdb, o.tracingOptions()...); err != nil {
 		return fmt.Errorf("redis: instrument tracing: %w", err)
 	}
 

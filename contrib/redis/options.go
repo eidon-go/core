@@ -80,9 +80,16 @@ func WithTelemetry(telemetry Telemetry) Option {
 }
 
 // WithTracingOptions adds options to the redisotel tracing, after the
-// tracer provider: redisotel.WithDialFilter(true) drops the spans of the
-// pool's background dials, redisotel.WithDBStatement(false) the command
-// arguments.
+// tracer provider and the module's defaults: redisotel.WithDialFilter(true)
+// drops the spans of the pool's background dials,
+// redisotel.WithDBStatement(false) the command arguments.
+//
+// The module turns the caller attributes (code.function, code.filepath,
+// code.lineno) off by default: redisotel takes the first frame outside
+// go-redis, which for the commands of eidon-go components (the ping of
+// Start and Healthcheck, contrib/ratelimit/redis) is always their own
+// wrapper, on every span. redisotel.WithCallerEnabled(true) turns them back
+// on, for commands the application issues itself.
 func WithTracingOptions(opts ...redisotel.TracingOption) Option {
 	return func(o *options) { o.tracingOpts = append(o.tracingOpts, opts...) }
 }
@@ -150,6 +157,15 @@ func (o *options) connectPolicy() retry.Policy {
 	return p.Logged(o.logger)
 }
 
+// tracingOptions are the redisotel tracing options: the tracer provider and
+// the module's defaults, then WithTracingOptions, which override them.
+func (o *options) tracingOptions() []redisotel.TracingOption {
+	return append([]redisotel.TracingOption{
+		redisotel.WithTracerProvider(o.tracerProvider),
+		redisotel.WithCallerEnabled(false),
+	}, o.tracingOpts...)
+}
+
 // universalOptions maps cfg and the options to go-redis options.
 func (o *options) universalOptions(cfg Config) *goredis.UniversalOptions {
 	universal := &goredis.UniversalOptions{ //nolint:exhaustruct_v5 // go-redis defaults for the rest; WithUniversalOptions
@@ -173,17 +189,15 @@ func (o *options) universalOptions(cfg Config) *goredis.UniversalOptions {
 		MinRetryBackoff:  cfg.MinRetryBackoff,
 		MaxRetryBackoff:  cfg.MaxRetryBackoff,
 
+		ConnMaxLifetimeJitter:       cfg.ConnMaxLifetimeJitter,
+		ConnMaxLifetimeReapInterval: cfg.ConnMaxLifetimeReapInterval,
+
 		// The deadline of a command's ctx bounds its socket reads and writes
 		// (Healthcheck within app's timeout, a ping in Start).
 		ContextTimeoutEnabled: true,
 	}
 
-	switch {
-	case universal.ConnMaxLifetime == 0:
-		universal.ConnMaxLifetime = DefaultConnMaxLifetime
-	case universal.ConnMaxLifetime < 0:
-		universal.ConnMaxLifetime = 0 // go-redis: never
-	}
+	recycling(universal)
 
 	switch {
 	case o.tlsConfig != nil:
@@ -197,6 +211,34 @@ func (o *options) universalOptions(cfg Config) *goredis.UniversalOptions {
 	}
 
 	return universal
+}
+
+// recycling maps the Config values of the connection lifetime, its jitter
+// and the reaper interval (already copied into universal) to go-redis's.
+func recycling(universal *goredis.UniversalOptions) {
+	switch {
+	case universal.ConnMaxLifetime == 0:
+		universal.ConnMaxLifetime = DefaultConnMaxLifetime
+	case universal.ConnMaxLifetime < 0:
+		universal.ConnMaxLifetime = 0 // go-redis: never
+	}
+
+	switch {
+	case universal.ConnMaxLifetime == 0, universal.ConnMaxLifetimeJitter < 0:
+		universal.ConnMaxLifetimeJitter = 0 // go-redis: no jitter
+	case universal.ConnMaxLifetimeJitter == 0:
+		universal.ConnMaxLifetimeJitter = universal.ConnMaxLifetime / lifetimeJitterDivisor
+	}
+
+	// ConnMaxIdleTime 0 is go-redis's 30m, so only -1 turns it off.
+	expires := universal.ConnMaxLifetime > 0 || universal.ConnMaxIdleTime >= 0
+
+	switch {
+	case universal.ConnMaxLifetimeReapInterval == 0 && expires:
+		universal.ConnMaxLifetimeReapInterval = DefaultConnMaxLifetimeReapInterval
+	case universal.ConnMaxLifetimeReapInterval < 0:
+		universal.ConnMaxLifetimeReapInterval = 0 // go-redis: no reaper
+	}
 }
 
 // defaultTLS is the configuration of Config.TLS: the system roots, and the
