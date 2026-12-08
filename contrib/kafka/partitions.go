@@ -163,7 +163,7 @@ func (r *run) startPartition(key topicPartition) *partition {
 	stop, stopFn := context.WithCancel(r.stop)
 	work, cancelWork := context.WithCancel(r.work)
 
-	p := &partition{ //nolint:exhaustruct_v5 // mu, queue, queued, throttled and fenced start empty
+	p := &partition{ //nolint:exhaustruct_v5 // mu, queue, queued, throttled, fenced, unhandled and fetched start empty
 		tp:         key,
 		stop:       stop,
 		stopFn:     stopFn,
@@ -262,7 +262,9 @@ func (r *run) pause(p *partition, rec *kgo.Record, cause error) {
 		return
 	}
 
-	r.rewinds[p.tp] = kgo.EpochOffset{Epoch: rec.LeaderEpoch, Offset: rec.Offset}
+	rewind := kgo.EpochOffset{Epoch: rec.LeaderEpoch, Offset: rec.Offset}
+	r.rewinds[p.tp] = rewind
+	p.unhandled = rewind
 	r.client.PauseFetchPartitions(p.tp.kgo())
 	r.c.addPaused(p.tp)
 
@@ -288,7 +290,14 @@ func (r *run) pause(p *partition, rec *kgo.Record, cause error) {
 // The rewinds of the revoked partitions are dropped once their workers are
 // done (a worker may still pause one): the next owner starts from the
 // committed offset.
-func (r *run) revoke(ctx context.Context, revoked map[string][]int32, rebalanceTimeout time.Duration) {
+// It returns the first unhandled offset of every stopped partition that
+// fetched records (see partition.unhandled), and none once the run is
+// stopping: a stop commits only the handled messages.
+func (r *run) revoke(
+	ctx context.Context,
+	revoked map[string][]int32,
+	rebalanceTimeout time.Duration,
+) map[string]map[int32]kgo.EpochOffset {
 	r.mu.Lock()
 
 	var stopping []*partition
@@ -309,13 +318,45 @@ func (r *run) revoke(ctx context.Context, revoked map[string][]int32, rebalanceT
 	r.stopPartitions(ctx, stopping, rebalanceTimeout)
 
 	r.mu.Lock()
-	defer r.mu.Unlock()
 
 	for topic, partitions := range revoked {
 		for _, partition := range partitions {
 			delete(r.rewinds, topicPartition{topic: topic, partition: partition})
 		}
 	}
+
+	r.mu.Unlock()
+
+	if r.stop.Err() != nil {
+		return nil
+	}
+
+	return firstUnhandled(stopping)
+}
+
+// firstUnhandled returns the first unhandled offsets of the parts that
+// fetched records, nil if none did.
+func firstUnhandled(parts []*partition) map[string]map[int32]kgo.EpochOffset {
+	var unhandled map[string]map[int32]kgo.EpochOffset
+
+	for _, p := range parts {
+		offset, ok := p.firstUnhandled()
+		if !ok {
+			continue
+		}
+
+		if unhandled == nil {
+			unhandled = map[string]map[int32]kgo.EpochOffset{}
+		}
+
+		if unhandled[p.tp.topic] == nil {
+			unhandled[p.tp.topic] = map[int32]kgo.EpochOffset{}
+		}
+
+		unhandled[p.tp.topic][p.tp.partition] = offset
+	}
+
+	return unhandled
 }
 
 // stopAll stops every worker and waits for them; the run is over.
@@ -430,6 +471,13 @@ type partition struct {
 	// fenced is set when a revoke left the worker behind: it marks and
 	// pauses nothing any more.
 	fenced bool
+	// unhandled is the first offset fetched and not marked, set once
+	// fetched is: the first record pushed, then the offset after the last
+	// marked record, or the record a pause rewinds to. The next owner of the
+	// partition must start there; a revoke commits it for a partition the
+	// group has no commit for (see Consumer.onRevoked).
+	unhandled kgo.EpochOffset
+	fetched   bool
 }
 
 // mark marks rec for commit unless the worker is fenced; it reports whether
@@ -444,7 +492,18 @@ func (p *partition) mark(client *kgo.Client, rec *kgo.Record) bool {
 
 	client.MarkCommitRecords(rec)
 
+	p.unhandled = kgo.EpochOffset{Epoch: rec.LeaderEpoch, Offset: rec.Offset + 1}
+
 	return true
+}
+
+// firstUnhandled returns the first offset fetched and not marked (see
+// unhandled); false when nothing was fetched.
+func (p *partition) firstUnhandled() (kgo.EpochOffset, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	return p.unhandled, p.fetched
 }
 
 func (p *partition) fence() {
@@ -466,10 +525,15 @@ func (p *partition) unlessFenced(fn func()) {
 	}
 }
 
-// push queues records for the worker and pauses the fetching of the
-// partition once pauseAt records wait.
+// push queues records, which must not be empty, for the worker and pauses
+// the fetching of the partition once pauseAt records wait.
 func (p *partition) push(client *kgo.Client, records []*kgo.Record) {
 	p.mu.Lock()
+	if !p.fetched {
+		p.fetched = true
+		p.unhandled = kgo.EpochOffset{Epoch: records[0].LeaderEpoch, Offset: records[0].Offset}
+	}
+
 	p.queue = append(p.queue, records)
 	p.queued += len(records)
 
