@@ -172,10 +172,17 @@ a.Add(cfg) // the watcher runs in cfg.Run
   `changed` — the sorted dotted paths that were added, removed or modified (at most 20, plus
   `changed_total` when there are more). Only paths are logged, never values: a document may
   hold secrets. A re-save of an identical document logs `changed=[]`. A deleted key logs
-  `config: watched key deleted`. The initial state of a watch is not logged as an update. A
-  watch that is back after a reconnect logs `config: watch resumed` (Info, with `attempts`),
-  pairing with `config: watch ended, reconnecting`; the first watch of a key logs
-  `config: watching key` at Debug.
+  `config: watched key deleted`. `changed` is relative to this key's document: a listed path
+  may not change the effective config if an environment variable or another watched key
+  overrides it.
+- The first watch of a key logs `config: watching key` at Debug. If the key's state then
+  differs from what `New` loaded (it changed between `New` and `Run`), that is logged first as
+  a normal `config: watched key updated` / `config: watched key deleted` line; an unchanged
+  state logs nothing at Info. A watch that is back after a reconnect logs one
+  `config: watch resumed` line (Info), pairing with `config: watch ended, reconnecting`:
+  `attempts` is the number of consecutive reconnects since the last healthy watch, `changed`
+  (plus `changed_total`) the paths that changed while the watch was down — `changed=[]` if
+  none.
 - An environment variable overriding a key pins it: hot reload does not change it.
 - `WithOptionalWatchedKeys` adds watched keys that may not exist yet: `New` treats a missing one
   as an empty document (as the watch treats a deleted key) instead of failing with

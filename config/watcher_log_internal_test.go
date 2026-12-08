@@ -187,9 +187,131 @@ func TestKV_WatchLogsResumedAfterReconnect(t *testing.T) {
 	attrs := recordAttrs(resumed)
 	assert.Equal(t, "/flags.json", attrs["key"].String())
 	assert.GreaterOrEqual(t, attrs["attempts"].Int64(), int64(1))
+	assert.Equal(t, []string{"v"}, attrs["changed"].Any())
+	assert.NotContains(t, attrs, "changed_total")
 
 	assert.Len(t, logs.records("config: watching key"), 1, "only the first watch logs at Debug")
 	assert.Empty(t, logs.records("config: watched key updated"))
+}
+
+func TestKV_WatchLogsResumedWithoutChanges(t *testing.T) {
+	t.Parallel()
+
+	kv := newFakeKV()
+	kv.SetData("/flags.json", []byte(`{"v": 1, "token": "resume-secret"}`))
+
+	logs := &logRecorder{}
+
+	cfg, err := New(t.Context(), WithKV(kv), WithWatchedKeys("/flags.json"), noEnv(),
+		WithLogger(slog.New(logs)), fastBackoff())
+	require.NoError(t, err)
+
+	startRun(t, cfg)
+	logs.waitFor(t, "config: watching key")
+	require.True(t, kv.WaitForWatcher("/flags.json", 1, time.Second))
+
+	kv.SetError("/flags.json", errors.New("connection lost"))
+	logs.waitFor(t, "config: watch resumed")
+
+	resumed := logs.records("config: watch resumed")
+	require.Len(t, resumed, 1)
+	assert.Equal(t, []string{}, recordAttrs(resumed[0])["changed"].Any())
+	assert.NotContains(t, recordAttrs(resumed[0]), "changed_total")
+	assert.Empty(t, logs.records("config: watched key updated"))
+
+	for _, r := range logs.all() {
+		assert.NotContains(t, recordText(t, r), "resume-secret")
+	}
+}
+
+func TestKV_WatchLogsChangeBetweenNewAndRun(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		change  func(kv *fakeKV)
+		wantMsg string
+		want    map[string]slog.Value
+	}{
+		{
+			name: "put",
+			change: func(kv *fakeKV) {
+				kv.SetData("/flags.json", []byte(`{"a": 2, "db": {"password": "later-secret"}}`))
+			},
+			wantMsg: "config: watched key updated",
+			want: map[string]slog.Value{
+				"key":     slog.StringValue("/flags.json"),
+				"event":   slog.StringValue("put"),
+				"bytes":   slog.IntValue(len(`{"a": 2, "db": {"password": "later-secret"}}`)),
+				"changed": slog.AnyValue([]string{"a", "db.password"}),
+			},
+		},
+		{
+			name:    "delete",
+			change:  func(kv *fakeKV) { kv.DeleteData("/flags.json") },
+			wantMsg: "config: watched key deleted",
+			want:    map[string]slog.Value{"key": slog.StringValue("/flags.json")},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			kv := newFakeKV()
+			kv.SetData("/flags.json", []byte(`{"a": 1, "db": {"password": "initial-secret"}}`))
+
+			logs := &logRecorder{}
+
+			cfg, err := New(t.Context(), WithKV(kv), WithOptionalWatchedKeys("/flags.json"), noEnv(),
+				WithLogger(slog.New(logs)), fastBackoff())
+			require.NoError(t, err)
+
+			tt.change(kv)
+			startRun(t, cfg)
+			logs.waitFor(t, "config: watching key")
+
+			recs := logs.records(tt.wantMsg)
+			require.Len(t, recs, 1, "a change between New and Run is logged on the first watch")
+			assert.Equal(t, slog.LevelInfo, recs[0].Level)
+
+			got := recordAttrs(recs[0])
+			require.Len(t, got, len(tt.want))
+
+			for k, v := range tt.want {
+				assert.Equal(t, v.Any(), got[k].Any(), k)
+			}
+
+			assert.Empty(t, logs.records("config: watch resumed"))
+
+			for _, r := range logs.all() {
+				text := recordText(t, r)
+				assert.NotContains(t, text, "initial-secret")
+				assert.NotContains(t, text, "later-secret")
+			}
+		})
+	}
+}
+
+func TestKV_WatchLogsNoUpdateForUnchangedFirstWatch(t *testing.T) {
+	t.Parallel()
+
+	kv := newFakeKV()
+	kv.SetData("/flags.json", []byte(`{"a": 1}`))
+
+	logs := &logRecorder{}
+
+	cfg, err := New(t.Context(), WithKV(kv), WithWatchedKeys("/flags.json"), noEnv(),
+		WithLogger(slog.New(logs)), fastBackoff())
+	require.NoError(t, err)
+
+	// Same content, different bytes: the parsed document is unchanged.
+	kv.SetData("/flags.json", []byte(`{ "a": 1 }`))
+	startRun(t, cfg)
+	logs.waitFor(t, "config: watching key")
+
+	assert.Empty(t, logs.records("config: watched key updated"))
+	assert.Empty(t, logs.records("config: watched key deleted"))
 }
 
 // all returns every record kept so far.

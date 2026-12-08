@@ -222,8 +222,15 @@ func WithEnvBootstrap() Option {
 }
 
 // WithLogger sets the logger for watch errors and reconnects, applied watch
-// updates (changed paths only, never values) and resumed watches. nil means
-// slog.Default().
+// updates and resumed watches. nil means slog.Default().
+//
+// Applied updates are logged at Info with the changed dotted paths, never the
+// values. The paths are relative to the key's own document: a listed path may
+// not change the effective config if an environment variable or another
+// watched key overrides it. The first watch of a key logs an update only when
+// its state differs from what New loaded. A watch back after a reconnect logs
+// one "config: watch resumed" line with attempts (consecutive reconnects since
+// the last healthy watch) and the paths that changed while it was down.
 func WithLogger(logger *slog.Logger) Option {
 	return func(o *options) {
 		if logger == nil {
