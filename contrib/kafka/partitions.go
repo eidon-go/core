@@ -296,11 +296,13 @@ func (r *run) pause(p *partition, rec *kgo.Record, cause error) {
 // revoke began: a stop commits only the handled messages. A stop that comes
 // while the revoke waits for the workers does not change that: the
 // partitions go to another member all the same.
+// It also returns how many workers it stopped and how many of them ran out
+// of the budget.
 func (r *run) revoke(
 	ctx context.Context,
 	revoked map[string][]int32,
-	rebalanceTimeout time.Duration,
-) map[string]map[int32]kgo.EpochOffset {
+	budget revokeBudget,
+) (map[string]map[int32]kgo.EpochOffset, revokeStats) {
 	runStopping := r.stop.Err() != nil
 
 	r.mu.Lock()
@@ -320,7 +322,7 @@ func (r *run) revoke(
 
 	r.mu.Unlock()
 
-	r.stopPartitions(ctx, stopping, rebalanceTimeout)
+	stats := r.stopPartitions(ctx, stopping, budget)
 
 	r.mu.Lock()
 
@@ -333,10 +335,39 @@ func (r *run) revoke(
 	r.mu.Unlock()
 
 	if runStopping {
-		return nil
+		return nil, stats
 	}
 
-	return firstUnhandled(stopping)
+	return firstUnhandled(stopping), stats
+}
+
+// revokeBudget is how long a revoke waits for the workers it stops: their
+// handlers' context is cancelled after cancelAfter, and the workers still
+// running after abandonAfter are fenced and left behind.
+type revokeBudget struct {
+	cancelAfter, abandonAfter time.Duration
+}
+
+// newRevokeBudget returns the budget for ConsumerConfig.RevokeTimeout: the
+// handlers are cancelled after revokeTimeout, capped at half the rebalance
+// timeout (also the default, for zero), and left behind half of that later,
+// so at three quarters of the rebalance timeout at the most.
+func newRevokeBudget(revokeTimeout, rebalanceTimeout time.Duration) revokeBudget {
+	cancelAfter := rebalanceTimeout / 2 //nolint:mnd // half
+	if revokeTimeout > 0 {
+		cancelAfter = min(revokeTimeout, cancelAfter)
+	}
+
+	return revokeBudget{
+		cancelAfter:  cancelAfter,
+		abandonAfter: cancelAfter + cancelAfter/2,
+	}
+}
+
+// revokeStats counts the workers a revoke stopped, those whose handlers'
+// context it cancelled and those it left behind.
+type revokeStats struct {
+	workers, cancelled, leftBehind int
 }
 
 // firstUnhandled returns the first unhandled offsets of the parts that
@@ -371,32 +402,52 @@ func (r *run) stopAll() {
 }
 
 // stopPartitions stops parts and waits for them: their waits end at once, a
-// message in flight finishes. So that the rebalance does not wait long
-// enough to kick the member out of the group, the handlers' context is
-// cancelled at half the rebalance timeout, and at three quarters the
-// workers still running — handlers that ignore their context — are fenced
-// and left behind: whatever they finish is neither committed nor paused,
-// and the message comes again at the next owner. It resumes the partitions
-// the backpressure paused, since franz-go keeps a pause across rebalances.
-func (r *run) stopPartitions(ctx context.Context, parts []*partition, rebalanceTimeout time.Duration) {
+// message in flight finishes. So that the rebalance does not stall the
+// member's other partitions, nor wait long enough to kick the member out of
+// the group, the handlers' context is cancelled after budget.cancelAfter
+// (by default half the rebalance timeout), and after budget.abandonAfter
+// (three quarters) the workers still running — handlers that ignore their
+// context — are fenced and left behind: whatever they finish is neither
+// committed nor paused, and the message comes again at the next owner. It
+// resumes the partitions the backpressure paused, since franz-go keeps a
+// pause across rebalances.
+func (r *run) stopPartitions(ctx context.Context, parts []*partition, budget revokeBudget) revokeStats {
 	if len(parts) == 0 {
-		return
+		return revokeStats{} //nolint:exhaustruct_v5 // nothing stopped
 	}
 
 	for _, p := range parts {
 		p.stopFn()
 	}
 
-	r.awaitStopped(ctx, parts, rebalanceTimeout)
+	stats := r.awaitStopped(ctx, parts, budget)
 
 	for _, p := range parts {
 		p.unthrottle(r.client)
 	}
+
+	return stats
+}
+
+// running counts the parts whose worker has not returned yet.
+func running(parts []*partition) int {
+	n := 0
+
+	for _, p := range parts {
+		select {
+		case <-p.done:
+		default:
+			n++
+		}
+	}
+
+	return n
 }
 
 // awaitStopped waits for the stopped parts, cancelling their handlers'
 // context and then fencing them as stopPartitions describes.
-func (r *run) awaitStopped(ctx context.Context, parts []*partition, rebalanceTimeout time.Duration) {
+func (r *run) awaitStopped(ctx context.Context, parts []*partition, budget revokeBudget) revokeStats {
+	stats := revokeStats{workers: len(parts)} //nolint:exhaustruct_v5 // counted below
 	done := make(chan struct{})
 	quit := make(chan struct{})
 
@@ -414,17 +465,18 @@ func (r *run) awaitStopped(ctx context.Context, parts []*partition, rebalanceTim
 		close(done)
 	}()
 
-	cancelAt := time.NewTimer(rebalanceTimeout / 2) //nolint:mnd // half
+	cancelAt := time.NewTimer(budget.cancelAfter)
 	defer cancelAt.Stop()
 
-	abandonAt := time.NewTimer(rebalanceTimeout * 3 / 4) //nolint:mnd // three quarters
+	abandonAt := time.NewTimer(budget.abandonAfter)
 	defer abandonAt.Stop()
 
 	select {
 	case <-done:
 	case <-cancelAt.C:
+		stats.cancelled = running(parts)
 		r.c.logger.WarnContext(ctx, "kafka revoke ran out of its budget, cancelling the handlers",
-			slog.Duration("budget", rebalanceTimeout/2)) //nolint:mnd // half
+			slog.Duration("budget", budget.cancelAfter), slog.Int("workers", stats.cancelled))
 
 		for _, p := range parts {
 			p.cancelWork()
@@ -433,14 +485,17 @@ func (r *run) awaitStopped(ctx context.Context, parts []*partition, rebalanceTim
 		select {
 		case <-done:
 		case <-abandonAt.C:
+			stats.leftBehind = running(parts)
 			r.c.logger.ErrorContext(ctx, "kafka revoke left behind handlers that ignore their context",
-				slog.Duration("rebalance_timeout", rebalanceTimeout))
+				slog.Duration("budget", budget.abandonAfter), slog.Int("workers", stats.leftBehind))
 
 			for _, p := range parts {
 				p.fence()
 			}
 		}
 	}
+
+	return stats
 }
 
 // partition is the worker state of one partition. Its queue holds the

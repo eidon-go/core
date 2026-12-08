@@ -66,6 +66,7 @@ return a.Run(ctx)
 | `Offset` | where a partition without a committed offset starts: `OffsetNewest` or `OffsetOldest` | `OffsetNewest` |
 | `MaxPollRecords` | records taken per poll; a partition with this many records waiting for its worker is not fetched until fewer than half wait | `DefaultMaxPollRecords` (500) |
 | `Concurrency` | handler calls at once, one slot per attempt (waits between attempts hold none); every partition has its own worker and its records stay in order | `1` |
+| `RevokeTimeout` | how long a rebalance waits for the messages in flight of the partitions it takes away before it cancels their handlers' ctx; handlers still running half of it later are left behind (see "Rebalances"); capped at half of `kgo.RebalanceTimeout` | half of `kgo.RebalanceTimeout` (30s) |
 
 TLS goes through `WithTLSConfig`; SASL, compression, partitioners, timeouts and every other
 franz-go setting through `WithKgoOpts`.
@@ -170,6 +171,22 @@ franz-go's buffer) and every record of a partition the member polled nothing fro
 lost to a fatal group error (the member was kicked out) stop the same way, without any commit.
 A stop that began before the revoke commits only the handled messages (see above); a stop that
 comes while the revoke waits for its messages in flight does not change the revoke's commit.
+
+**Revoke stall.** While a revoke waits, the member fetches none of its partitions, not even the
+ones it keeps (`BlockRebalanceOnPoll`, above): once their workers have drained the records they
+hold, they idle until the revoke is done. One slow handler on a revoked partition thus stalls the
+whole member — up to about 45s by default on every rebalance, and scaling or a rolling deploy
+causes several in a row. To shorten the stall, write handlers that return when their ctx is
+cancelled, and set `RevokeTimeout`: the handlers' ctx is then cancelled after `RevokeTimeout`, and
+handlers still running half of `RevokeTimeout` later are left behind as above. `RevokeTimeout` is
+capped at half of the rebalance timeout (its default), so that the wait never exceeds three
+quarters of it. A shorter budget means more redelivery — the messages cut off are not committed
+and come again at the partitions' next owners — but delivery stays at least once. Every revoke of
+partitions is logged as `kafka revoke done` with its `duration` (the wait plus the commit), the
+number of revoked `partitions` and of the `workers` stopped, `cancelled` and `left_behind`: at Info
+when it took a second or more or a handler was cancelled, at Debug otherwise. Its duration is also
+recorded in the `kafka.revoke.duration` histogram (seconds, attribute
+`messaging.consumer.group.name`) of the meter provider (`WithMeterProvider`).
 
 **Errors.** When the handler returns an error, the `ErrorHandler` passed to `NewConsumer` chooses
 an `ErrorAction`. There is no default: choose the strategy for production deliberately. With

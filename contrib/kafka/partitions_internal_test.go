@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/twmb/franz-go/pkg/kgo"
+	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/metric/noop"
 	tracenoop "go.opentelemetry.io/otel/trace/noop"
 )
@@ -214,9 +216,10 @@ func TestRun_RevokeReturnsTheFirstUnhandledOffsets(t *testing.T) {
 		start(r, 1, false)
 		start(r, 3, true) // not revoked
 
-		got := r.revoke(t.Context(), revoked, time.Minute)
+		got, stats := r.revoke(t.Context(), revoked, newRevokeBudget(0, time.Minute))
 
 		assert.Equal(t, map[string]map[int32]kgo.EpochOffset{"orders": {0: testOffset(10)}}, got)
+		assert.Equal(t, revokeStats{workers: 2}, stats)
 		assert.Contains(t, r.parts, topicPartition{topic: "orders", partition: 3}, "the other partitions go on")
 	})
 
@@ -227,7 +230,8 @@ func TestRun_RevokeReturnsTheFirstUnhandledOffsets(t *testing.T) {
 		start(r, 0, true)
 		r.cancel()
 
-		assert.Nil(t, r.revoke(t.Context(), revoked, time.Minute))
+		got, _ := r.revoke(t.Context(), revoked, newRevokeBudget(0, time.Minute))
+		assert.Nil(t, got)
 	})
 
 	t.Run("stopped while the revoke waits", func(t *testing.T) {
@@ -248,7 +252,10 @@ func TestRun_RevokeReturnsTheFirstUnhandledOffsets(t *testing.T) {
 
 		got := make(chan map[string]map[int32]kgo.EpochOffset, 1)
 
-		go func() { got <- r.revoke(t.Context(), revoked, time.Minute) }()
+		go func() {
+			unhandled, _ := r.revoke(t.Context(), revoked, newRevokeBudget(0, time.Minute))
+			got <- unhandled
+		}()
 
 		wait(t, p.stop.Done()) // the revoke stopped the worker and waits for it
 		r.cancel()
@@ -256,4 +263,209 @@ func TestRun_RevokeReturnsTheFirstUnhandledOffsets(t *testing.T) {
 
 		assert.Equal(t, map[string]map[int32]kgo.EpochOffset{"orders": {0: testOffset(10)}}, wait(t, got))
 	})
+}
+
+func TestNewRevokeBudget(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name          string
+		revokeTimeout time.Duration
+		want          revokeBudget
+	}{
+		{
+			name: "zero: half and three quarters of the rebalance timeout",
+			want: revokeBudget{cancelAfter: 30 * time.Second, abandonAfter: 45 * time.Second},
+		},
+		{
+			name:          "shorter: left behind half of it later",
+			revokeTimeout: 2 * time.Second,
+			want:          revokeBudget{cancelAfter: 2 * time.Second, abandonAfter: 3 * time.Second},
+		},
+		{
+			name:          "longer than half the rebalance timeout: capped",
+			revokeTimeout: 50 * time.Second,
+			want:          revokeBudget{cancelAfter: 30 * time.Second, abandonAfter: 45 * time.Second},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			assert.Equal(t, tt.want, newRevokeBudget(tt.revokeTimeout, time.Minute))
+		})
+	}
+}
+
+// A revoke cancels the context of a handler still running after
+// cancelAfter; a worker still running after abandonAfter, whose handler
+// ignores its context, is fenced and left behind: it marks nothing any more.
+func TestRun_RevokeBudget(t *testing.T) {
+	t.Parallel()
+
+	revoked := map[string][]int32{"orders": {0}}
+	budget := revokeBudget{cancelAfter: 10 * time.Millisecond, abandonAfter: 500 * time.Millisecond}
+
+	tests := []struct {
+		name         string
+		honoursCtx   bool
+		want         revokeStats
+		wantMarkable bool
+	}{
+		{
+			name:         "handler honours its context",
+			honoursCtx:   true,
+			want:         revokeStats{workers: 1, cancelled: 1},
+			wantMarkable: true,
+		},
+		{
+			name: "handler ignores its context",
+			want: revokeStats{workers: 1, cancelled: 1, leftBehind: 1},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			r := testRun(t)
+
+			// A worker whose handler is in flight, run by hand.
+			p := testPartition(r)
+			p.stop, p.stopFn = context.WithCancel(r.stop)
+			p.work, p.cancelWork = context.WithCancel(r.work)
+			p.done = make(chan struct{})
+
+			r.mu.Lock()
+			r.parts[p.tp] = p
+			r.mu.Unlock()
+
+			if tt.honoursCtx {
+				go func() {
+					<-p.work.Done()
+					close(p.done)
+				}()
+			}
+
+			_, stats := r.revoke(t.Context(), revoked, budget)
+
+			assert.Equal(t, tt.want, stats)
+			require.ErrorIs(t, p.work.Err(), context.Canceled, "the handler's context is cancelled")
+
+			p.mu.Lock()
+			fenced := p.fenced
+			p.mu.Unlock()
+
+			assert.Equal(t, !tt.wantMarkable, fenced)
+
+			if !tt.wantMarkable {
+				assert.False(t, p.mark(r.client, testRecord(1)), "a worker left behind marks nothing")
+			}
+		})
+	}
+}
+
+// recordedHistogram keeps the values recorded.
+type recordedHistogram struct {
+	noop.Float64Histogram
+
+	mu     sync.Mutex
+	values []float64
+}
+
+func (h *recordedHistogram) Record(_ context.Context, v float64, _ ...metric.RecordOption) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	h.values = append(h.values, v)
+}
+
+// levelRecorder is a slog.Handler that keeps the level of every message.
+type levelRecorder struct {
+	mu     sync.Mutex
+	levels map[string][]slog.Level
+}
+
+func (*levelRecorder) Enabled(context.Context, slog.Level) bool { return true }
+
+func (l *levelRecorder) Handle(_ context.Context, r slog.Record) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	l.levels[r.Message] = append(l.levels[r.Message], r.Level)
+
+	return nil
+}
+
+func (l *levelRecorder) WithAttrs([]slog.Attr) slog.Handler { return l }
+
+func (l *levelRecorder) WithGroup(string) slog.Handler { return l }
+
+func TestConsumer_ObserveRevoke(t *testing.T) {
+	t.Parallel()
+
+	revoked := map[string][]int32{"orders": {0}}
+
+	tests := []struct {
+		name      string
+		revoked   map[string][]int32
+		stats     revokeStats
+		took      time.Duration
+		wantLevel []slog.Level
+	}{
+		{
+			name:      "fast",
+			revoked:   revoked,
+			stats:     revokeStats{workers: 1},
+			took:      time.Millisecond,
+			wantLevel: []slog.Level{slog.LevelDebug},
+		},
+		{
+			name:      "slow",
+			revoked:   revoked,
+			stats:     revokeStats{workers: 1},
+			took:      slowRevoke,
+			wantLevel: []slog.Level{slog.LevelInfo},
+		},
+		{
+			name:      "handlers cancelled",
+			revoked:   revoked,
+			stats:     revokeStats{workers: 1, cancelled: 1},
+			took:      time.Millisecond,
+			wantLevel: []slog.Level{slog.LevelInfo},
+		},
+		{
+			name:      "handlers left behind",
+			revoked:   revoked,
+			stats:     revokeStats{workers: 1, cancelled: 1, leftBehind: 1},
+			took:      time.Millisecond,
+			wantLevel: []slog.Level{slog.LevelInfo},
+		},
+		{
+			name:    "no partitions: not observed",
+			revoked: map[string][]int32{},
+			took:    time.Millisecond,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			logs := &levelRecorder{levels: map[string][]slog.Level{}}
+			hist := &recordedHistogram{}
+			c := &Consumer{logger: slog.New(logs), revokeDuration: hist}
+
+			c.observeRevoke(t.Context(), tt.revoked, tt.stats, tt.took)
+
+			assert.Equal(t, tt.wantLevel, logs.levels["kafka revoke done"])
+
+			if tt.wantLevel == nil {
+				assert.Empty(t, hist.values)
+			} else {
+				assert.Equal(t, []float64{tt.took.Seconds()}, hist.values)
+			}
+		})
+	}
 }
