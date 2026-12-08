@@ -3,6 +3,7 @@ package redis
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
 	"strings"
 	"sync"
@@ -223,35 +224,83 @@ func TestMetrics(t *testing.T) {
 func TestMetricsTellCancellationsFromStoreErrors(t *testing.T) {
 	t.Parallel()
 
-	srv := miniredis.RunT(t)
-	closed := srv.Addr()
-	srv.Close()
-
 	tests := []struct {
 		name    string
-		addr    string
 		timeout time.Duration
-		ctx     func(context.Context) (context.Context, context.CancelFunc)
-		want    string
+		// setup returns the store address and the caller's context.
+		setup func(t *testing.T) (string, context.Context)
+		want  string
 	}{
 		{
-			name: "store down", addr: closed, timeout: time.Hour,
-			ctx: live, want: "error",
-		},
-		{
-			name: "own timeout", addr: hangingStore(t), timeout: 20 * time.Millisecond,
-			ctx: live, want: "error",
-		},
-		{
-			name: "caller cancelled", addr: miniredis.RunT(t).Addr(), timeout: time.Hour,
-			ctx: cancelled, want: "canceled",
-		},
-		{
-			name: "caller deadline", addr: hangingStore(t), timeout: time.Hour,
-			ctx: func(ctx context.Context) (context.Context, context.CancelFunc) {
-				return context.WithTimeout(ctx, 20*time.Millisecond)
+			name: "store down", timeout: time.Hour, want: "error",
+			setup: func(t *testing.T) (string, context.Context) {
+				t.Helper()
+
+				return fakeStore(t, func(conn net.Conn) { _ = conn.Close() }), t.Context()
 			},
-			want: "canceled",
+		},
+		{
+			name: "limiter timeout", timeout: 20 * time.Millisecond, want: "error",
+			setup: func(t *testing.T) (string, context.Context) {
+				t.Helper()
+
+				return hangingStore(t), t.Context()
+			},
+		},
+		{
+			name: "caller deadline expires during the call", timeout: -1, want: "error",
+			setup: func(t *testing.T) (string, context.Context) {
+				t.Helper()
+
+				// A store that hangs past the caller's own deadline is an outage.
+				ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+				t.Cleanup(cancel)
+
+				return hangingStore(t), ctx
+			},
+		},
+		{
+			name: "caller cancelled before the call", timeout: time.Hour, want: "canceled",
+			setup: func(t *testing.T) (string, context.Context) {
+				t.Helper()
+
+				ctx, cancel := context.WithCancel(t.Context())
+				cancel()
+
+				return hangingStore(t), ctx
+			},
+		},
+		{
+			name: "caller deadline passed before the call", timeout: time.Hour, want: "canceled",
+			setup: func(t *testing.T) (string, context.Context) {
+				t.Helper()
+
+				ctx, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+				t.Cleanup(cancel)
+
+				return hangingStore(t), ctx
+			},
+		},
+		{
+			name: "caller cancelled during the call", timeout: -1, want: "canceled",
+			setup: func(t *testing.T) (string, context.Context) {
+				t.Helper()
+
+				ctx, cancel := context.WithCancel(t.Context())
+				t.Cleanup(cancel)
+
+				// The store gets the request, the caller cancels, then the
+				// store drops the connection: the call fails after the cancel.
+				addr := fakeStore(t, func(conn net.Conn) {
+					_, _ = conn.Read(make([]byte, 1))
+
+					cancel()
+
+					_ = conn.Close()
+				})
+
+				return addr, ctx
+			},
 		},
 	}
 
@@ -261,16 +310,15 @@ func TestMetricsTellCancellationsFromStoreErrors(t *testing.T) {
 
 			reader := sdkmetric.NewManualReader()
 
-			client := goredis.NewClient(&goredis.Options{Addr: tt.addr, MaxRetries: -1, ContextTimeoutEnabled: true})
+			addr, ctx := tt.setup(t)
+
+			client := goredis.NewClient(&goredis.Options{Addr: addr, MaxRetries: -1, ContextTimeoutEnabled: true})
 
 			t.Cleanup(func() { _ = client.Close() })
 
 			limiter, err := New(client, Config{Prefix: "test", Timeout: tt.timeout},
 				WithMeterProvider(sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))))
 			require.NoError(t, err)
-
-			ctx, cancel := tt.ctx(t.Context())
-			defer cancel()
 
 			_, err = limiter.Allow(ctx, "login", "a@example.com", ratelimit.PerHour(1))
 			require.ErrorIs(t, err, ratelimit.ErrUnavailable)
@@ -296,57 +344,52 @@ func TestMetricsTellCancellationsFromStoreErrors(t *testing.T) {
 	}
 }
 
-func live(ctx context.Context) (context.Context, context.CancelFunc) {
-	return ctx, func() {}
-}
-
-func cancelled(ctx context.Context) (context.Context, context.CancelFunc) {
-	ctx, cancel := context.WithCancel(ctx)
-	cancel()
-
-	return ctx, cancel
-}
-
 // hangingStore returns the address of a server that accepts connections and
 // never answers.
 func hangingStore(t *testing.T) string {
+	t.Helper()
+
+	return fakeStore(t, func(conn net.Conn) { _, _ = io.Copy(io.Discard, conn) })
+}
+
+// fakeStore returns the address of a local server that runs handle on every
+// connection it accepts. The listener and every connection are closed at the
+// end of the test, so its port is not freed while the test still dials it.
+func fakeStore(t *testing.T, handle func(net.Conn)) string {
 	t.Helper()
 
 	lis, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 
 	var (
-		mu    sync.Mutex
-		conns []net.Conn
+		conns    []net.Conn
+		accept   sync.WaitGroup
+		handlers sync.WaitGroup
 	)
 
-	done := make(chan struct{})
-
-	go func() {
-		defer close(done)
-
+	accept.Go(func() {
 		for {
 			conn, err := lis.Accept()
 			if err != nil {
 				return
 			}
 
-			mu.Lock()
+			conns = append(conns, conn) // read only after accept.Wait
 
-			conns = append(conns, conn) // held open, never answered
-
-			mu.Unlock()
+			handlers.Go(func() { handle(conn) })
 		}
-	}()
+	})
 
 	t.Cleanup(func() {
 		_ = lis.Close()
 
-		<-done
+		accept.Wait()
 
 		for _, conn := range conns {
 			_ = conn.Close()
 		}
+
+		handlers.Wait()
 	})
 
 	return lis.Addr().String()

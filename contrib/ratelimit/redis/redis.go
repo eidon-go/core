@@ -54,8 +54,14 @@ const (
 // instances and replica expiry do not matter.
 //
 // Store failures and Config.Timeout are reported as ratelimit.ErrUnavailable.
-// In ratelimit.decisions such a call is "error", or "canceled" when the
-// caller's context ended (a client that went away is not a store outage).
+// In ratelimit.decisions such a call is "canceled" when the caller's context
+// had already ended (cancelled or past its deadline) before the store call, or
+// was cancelled explicitly (context.Canceled) during it: a client that went
+// away is not a store outage. Every other failure is "error" — including a
+// call whose caller's deadline expired while waiting for the store, since a
+// store that hangs shows up exactly that way. errors.Is on the returned error
+// still sees the caller's deadline (see unavailable); only the metric is
+// narrower.
 //
 // A Limiter has no lifecycle of its own: the client belongs to whoever
 // created it (the redis module's Client). Register the servers that use the
@@ -100,10 +106,12 @@ func (l *Limiter) AllowN(
 		return ratelimit.Result{}, fmt.Errorf("ratelimit/redis: %w", err)
 	}
 
+	endedBefore := ended(ctx) != nil
+
 	start := time.Now()
 	res, err := l.run(ctx, rule, subject, limit, n, true)
 
-	l.metrics.Record(ctx, rule, start, true, resultName(ctx, res, err))
+	l.metrics.Record(ctx, rule, start, true, resultName(ctx, endedBefore, res, err))
 
 	return res, err
 }
@@ -222,12 +230,16 @@ func ended(ctx context.Context) error {
 }
 
 // resultName is the ratelimit.result of a counting call. ctx is the caller's
-// context, not the one run bounds with Config.Timeout: a failed call whose
-// caller's context ended (cancelled, or its own deadline passed) is
-// "canceled"; one cut by Config.Timeout is a store problem, "error".
-func resultName(ctx context.Context, res ratelimit.Result, err error) string {
+// context, not the one run bounds with Config.Timeout; endedBefore tells
+// whether it had ended before the store call. A failed call is "canceled"
+// only when the caller's context had ended before the call or was cancelled
+// explicitly (context.Canceled). A caller deadline that expires during the
+// call stays "error", like a call cut by Config.Timeout: with a store that
+// hangs, that is the main outage signal. This is narrower than ended, which
+// unavailable uses to match errors, not to alert.
+func resultName(ctx context.Context, endedBefore bool, res ratelimit.Result, err error) string {
 	switch {
-	case err != nil && ended(ctx) != nil:
+	case err != nil && (endedBefore || errors.Is(ctx.Err(), context.Canceled)):
 		return telemetry.ResultCanceled
 	case err != nil:
 		return telemetry.ResultError

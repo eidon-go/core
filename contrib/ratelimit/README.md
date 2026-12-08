@@ -237,10 +237,13 @@ Metrics (no subject in any attribute: unbounded cardinality, personal data):
 | `ratelimit.shadowed` (counter, middleware) | `ratelimit.rule` | requests a shadow rule let through |
 | `ratelimit.rejected` (counter, middleware) | `ratelimit.rule`, `ratelimit.reason` = `limited` \| `unavailable` | requests the middleware rejected |
 
-`ratelimit.result` (Redis limiter): `error` is a store failure — the store did not answer, or
-not within `Config.Timeout` — while the caller's context is still live: alert on it. `canceled`
-is a failed call whose caller's context ended (a client that went away, or a request whose own
-deadline passed). The memory limiter records only `allowed` and `limited`.
+`ratelimit.result` (Redis limiter): `canceled` is a failed call whose caller's context had
+already ended (cancelled or past its deadline) before the store call, or was cancelled
+explicitly (`context.Canceled`) during it — a client that went away. Every other failure is
+`error`: the store did not answer, not within `Config.Timeout`, or not before the caller's own
+deadline expired during the call (a hanging store shows up exactly that way): alert on it. The
+returned error still wraps `context.DeadlineExceeded` in that last case; only the metric is
+narrower. The memory limiter records only `allowed` and `limited`.
 
 `ratelimit.rejected` is recorded before the `WithOnLimited` response (or the default 429/503):
 `limited` when the rule's limit is exhausted, `unavailable` when a fail-closed rule could not
