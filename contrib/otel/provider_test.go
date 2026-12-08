@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -33,6 +34,7 @@ import (
 	collectormetrics "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
 	collectortrace "go.opentelemetry.io/proto/otlp/collector/trace/v1"
 	commonpb "go.opentelemetry.io/proto/otlp/common/v1"
+	metricspb "go.opentelemetry.io/proto/otlp/metrics/v1"
 	resourcepb "go.opentelemetry.io/proto/otlp/resource/v1"
 	"google.golang.org/protobuf/proto"
 
@@ -294,6 +296,153 @@ func TestNew_ProviderOptions(t *testing.T) {
 	emitAll(t, p)
 	assert.Empty(t, spans.GetSpans(), "the sampler from WithTracerProviderOptions drops every span")
 	require.NoError(t, p.Shutdown(t.Context()))
+}
+
+func TestNew_ExponentialHistograms(t *testing.T) {
+	t.Parallel()
+
+	// "pinned" has a view of its own with explicit buckets; "renamed" has a
+	// view that sets no aggregation.
+	views := otel.WithMeterProviderOptions(
+		sdkmetric.WithView(sdkmetric.NewView(
+			sdkmetric.Instrument{Name: "pinned"},
+			sdkmetric.Stream{Aggregation: sdkmetric.AggregationExplicitBucketHistogram{Boundaries: []float64{1, 10}}},
+		)),
+		sdkmetric.WithView(sdkmetric.NewView(
+			sdkmetric.Instrument{Name: "renamed"},
+			sdkmetric.Stream{Name: "renamed.view"},
+		)),
+	)
+
+	tests := []struct {
+		name        string
+		opts        []otel.Option
+		wantTypes   map[string]string
+		wantBuckets bucketRange // of the most positive buckets of "latency"
+	}{
+		{
+			name: "off by default",
+			opts: []otel.Option{views},
+			wantTypes: map[string]string{
+				"latency": "histogram", "pinned": "histogram", "renamed.view": "histogram", "requests": "sum",
+			},
+		},
+		{
+			name: "SDK default size",
+			opts: []otel.Option{otel.WithExponentialHistograms(0), views},
+			wantTypes: map[string]string{
+				"latency": "exponential_histogram", "pinned": "histogram",
+				"renamed.view": "exponential_histogram", "requests": "sum",
+			},
+			wantBuckets: bucketRange{min: 5},
+		},
+		{
+			name: "bounded size",
+			opts: []otel.Option{views, otel.WithExponentialHistograms(4)},
+			wantTypes: map[string]string{
+				"latency": "exponential_histogram", "pinned": "histogram",
+				"renamed.view": "exponential_histogram", "requests": "sum",
+			},
+			wantBuckets: bucketRange{max: 4},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			collector := newCollector(t)
+			srv := httptest.NewServer(collector)
+			t.Cleanup(srv.Close)
+
+			p, err := otel.New(otel.Config{ServiceName: "svc", Endpoint: srv.URL, Metrics: true}, tt.opts...)
+			require.NoError(t, err)
+
+			recordHistograms(t, p)
+			require.NoError(t, p.Shutdown(t.Context()))
+
+			got := collector.snapshot()
+			assert.Equal(t, tt.wantTypes, got.metricTypes)
+
+			if tt.wantBuckets.max > 0 {
+				assert.Positive(t, got.expBuckets["latency"])
+				assert.LessOrEqual(t, got.expBuckets["latency"], tt.wantBuckets.max)
+			}
+
+			assert.GreaterOrEqual(t, got.expBuckets["latency"], tt.wantBuckets.min)
+		})
+	}
+}
+
+func TestNew_ExponentialHistogramsLeaveOwnReaders(t *testing.T) {
+	t.Parallel()
+
+	reader := sdkmetric.NewManualReader()
+
+	p, err := otel.New(otel.Config{ServiceName: "svc"},
+		otel.WithMetricReader(reader), otel.WithExponentialHistograms(0))
+	require.NoError(t, err)
+
+	recordHistograms(t, p)
+
+	var rm metricdata.ResourceMetrics
+	require.NoError(t, reader.Collect(t.Context(), &rm))
+	require.Len(t, rm.ScopeMetrics, 1)
+
+	for _, m := range rm.ScopeMetrics[0].Metrics {
+		if m.Name == "latency" {
+			assert.IsType(t, metricdata.Histogram[float64]{}, m.Data,
+				"a reader from WithMetricReader keeps its own aggregation selector")
+		}
+	}
+
+	require.NoError(t, p.Shutdown(t.Context()))
+}
+
+func TestNew_ExponentialHistogramsNegativeSize(t *testing.T) {
+	t.Parallel()
+
+	reader := sdkmetric.NewManualReader()
+
+	for _, cfg := range []otel.Config{
+		{ServiceName: "svc"},
+		{ServiceName: "svc", Endpoint: "http://localhost:4318", Metrics: true},
+	} {
+		_, err := otel.New(cfg, otel.WithExponentialHistograms(-1))
+		require.ErrorIs(t, err, otel.ErrInvalidConfig)
+		require.ErrorContains(t, err, "WithExponentialHistograms: maxSize -1 is negative")
+	}
+
+	_, err := otel.New(otel.Config{}, otel.WithMetricReader(reader), otel.WithExponentialHistograms(-1))
+	require.ErrorIs(t, err, otel.ErrInvalidConfig)
+	require.ErrorContains(t, err, "serviceName is required", "Config and option errors are reported together")
+	require.ErrorContains(t, err, "maxSize -1 is negative")
+	require.ErrorIs(t, reader.Shutdown(t.Context()), sdkmetric.ErrReaderShutdown,
+		"New shuts down the reader it was given when the option is invalid")
+}
+
+// bucketRange bounds a bucket count; a zero max is no upper bound.
+type bucketRange struct{ min, max int }
+
+// recordHistograms records into the histograms "latency" (values over many
+// orders of magnitude), "pinned" and "renamed", and the counter "requests".
+func recordHistograms(t *testing.T, p *otel.Provider) {
+	t.Helper()
+
+	meter := p.MeterProvider().Meter("test")
+
+	for _, name := range []string{"latency", "pinned", "renamed"} {
+		h, err := meter.Float64Histogram(name)
+		require.NoError(t, err)
+
+		for v := 0.001; v < 1e6; v *= 3 {
+			h.Record(t.Context(), v)
+		}
+	}
+
+	counter, err := meter.Int64Counter("requests")
+	require.NoError(t, err)
+	counter.Add(t.Context(), 1)
 }
 
 func TestProvider_ShutdownOnce(t *testing.T) {
@@ -600,12 +749,19 @@ type collected struct {
 	spans     []string
 	metrics   []string
 	logs      []string
+
+	metricTypes map[string]string // metric name → OTLP data type
+	expBuckets  map[string]int    // metric name → most positive buckets in a data point
 }
 
 func newCollector(t *testing.T) *collector {
 	t.Helper()
 
-	return &collector{t: t, collected: collected{resources: map[string]map[string]string{}}}
+	return &collector{t: t, collected: collected{
+		resources:   map[string]map[string]string{},
+		metricTypes: map[string]string{},
+		expBuckets:  map[string]int{},
+	}}
 }
 
 func (c *collector) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -661,8 +817,26 @@ func (c *collector) recordMetrics(body []byte) {
 		for _, sm := range rm.GetScopeMetrics() {
 			for _, m := range sm.GetMetrics() {
 				c.metrics = append(c.metrics, m.GetName())
+				c.recordMetricType(m)
 			}
 		}
+	}
+}
+
+func (c *collector) recordMetricType(m *metricspb.Metric) {
+	switch data := m.GetData().(type) {
+	case *metricspb.Metric_Histogram:
+		c.metricTypes[m.GetName()] = "histogram"
+	case *metricspb.Metric_ExponentialHistogram:
+		c.metricTypes[m.GetName()] = "exponential_histogram"
+
+		for _, dp := range data.ExponentialHistogram.GetDataPoints() {
+			c.expBuckets[m.GetName()] = max(c.expBuckets[m.GetName()], len(dp.GetPositive().GetBucketCounts()))
+		}
+	case *metricspb.Metric_Sum:
+		c.metricTypes[m.GetName()] = "sum"
+	default:
+		c.metricTypes[m.GetName()] = fmt.Sprintf("%T", data)
 	}
 }
 
