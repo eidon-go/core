@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -242,25 +243,139 @@ func TestShadow(t *testing.T) {
 func shadowed(t *testing.T, f *fixture) map[string]int64 {
 	t.Helper()
 
+	return counterSums(t, f.reader, "ratelimit.shadowed", "ratelimit.rule")
+}
+
+// counterSums returns the sums of the int64 counter name by the values of
+// keys, joined with "|".
+func counterSums(t *testing.T, reader *sdkmetric.ManualReader, name string, keys ...string) map[string]int64 {
+	t.Helper()
+
 	var data metricdata.ResourceMetrics
-	require.NoError(t, f.reader.Collect(t.Context(), &data))
+	require.NoError(t, reader.Collect(t.Context(), &data))
 
 	sums := map[string]int64{}
 
 	for _, scope := range data.ScopeMetrics {
 		for _, m := range scope.Metrics {
-			if m.Name != "ratelimit.shadowed" {
+			if m.Name != name {
 				continue
 			}
 
 			for _, point := range m.Data.(metricdata.Sum[int64]).DataPoints { //nolint:forcetypeassert // a counter
-				rule, _ := point.Attributes.Value(attribute.Key("ratelimit.rule"))
-				sums[rule.AsString()] += point.Value
+				values := make([]string, 0, len(keys))
+
+				for _, key := range keys {
+					value, _ := point.Attributes.Value(attribute.Key(key))
+					values = append(values, value.AsString())
+				}
+
+				sums[strings.Join(values, "|")] += point.Value
 			}
 		}
 	}
 
 	return sums
+}
+
+func TestRejectedCounter(t *testing.T) {
+	t.Parallel()
+
+	outage := failing{err: errors.Join(ratelimit.ErrUnavailable, errors.New("connection refused"))}
+	failClosed := rlmw.Rule{Limit: ratelimit.PerMinute(1), Shadow: false, FailClosed: true}
+	shadow := rlmw.Rule{Limit: ratelimit.PerMinute(1), Shadow: true, FailClosed: true}
+
+	tests := []struct {
+		name      string
+		limiter   ratelimit.Limiter // nil: a memory limiter
+		rule      rlmw.Rule
+		onLimited bool
+		wantCode  int // of the second request
+		want      map[string]int64
+	}{
+		{
+			name: "limited", rule: *perMinute(1), wantCode: http.StatusTooManyRequests,
+			want: map[string]int64{"default|limited": 1},
+		},
+		{
+			name: "limited with WithOnLimited", rule: *perMinute(1), onLimited: true, wantCode: http.StatusTeapot,
+			want: map[string]int64{"default|limited": 1},
+		},
+		{
+			name: "fail closed", limiter: outage, rule: failClosed, wantCode: http.StatusServiceUnavailable,
+			want: map[string]int64{"default|unavailable": 2},
+		},
+		{
+			name: "fail closed with WithOnLimited", limiter: outage, rule: failClosed, onLimited: true,
+			wantCode: http.StatusTeapot, want: map[string]int64{"default|unavailable": 2},
+		},
+		{name: "shadow over its limit", rule: shadow, wantCode: http.StatusNoContent, want: map[string]int64{}},
+		{
+			name:     "shadow on a store error",
+			limiter:  outage,
+			rule:     shadow,
+			wantCode: http.StatusNoContent,
+			want:     map[string]int64{},
+		},
+		{
+			name:     "fail open",
+			limiter:  outage,
+			rule:     *perMinute(1),
+			wantCode: http.StatusNoContent,
+			want:     map[string]int64{},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			var (
+				served   atomic.Int64
+				onCalls  int
+				reader   = sdkmetric.NewManualReader()
+				limiter  = tt.limiter
+				rules    = &rlmw.Rules{Enabled: true, Default: &tt.rule}
+				rejected = func() map[string]int64 {
+					return counterSums(t, reader, "ratelimit.rejected", "ratelimit.rule", "ratelimit.reason")
+				}
+			)
+
+			if limiter == nil {
+				limiter = ratelimit.NewMemory(ratelimit.WithClock(limitertest.NewClock().Now))
+			}
+
+			opts := []rlmw.Option{
+				rlmw.WithLogger(slog.New(slog.DiscardHandler)),
+				rlmw.WithMeterProvider(sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))),
+			}
+
+			if tt.onLimited {
+				opts = append(opts, rlmw.WithOnLimited(func(w http.ResponseWriter, _ *http.Request, _ rlmw.Decision) {
+					onCalls++
+					assert.Equal(t, int64(onCalls), sumOf(rejected()), "counted before onLimited")
+
+					w.WriteHeader(http.StatusTeapot)
+				}))
+			}
+
+			h := newHandler(t, limiter, func() *rlmw.Rules { return rules }, &served, opts...)
+
+			do(t, h, client, "/")
+			assert.Equal(t, tt.wantCode, do(t, h, client, "/").Code)
+			assert.Equal(t, tt.want, rejected())
+		})
+	}
+}
+
+func sumOf(sums map[string]int64) int64 {
+	var total int64
+
+	for _, v := range sums {
+		total += v
+	}
+
+	return total
 }
 
 // failing is a limiter whose every call fails with err.
