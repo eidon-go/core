@@ -21,7 +21,7 @@ func TestUniversalOptions(t *testing.T) {
 		assert.Equal(t, []string{"a:6379"}, u.Addrs)
 		assert.Equal(t, DefaultConnMaxLifetime, u.ConnMaxLifetime)
 		assert.Equal(t, DefaultConnMaxLifetimeReapInterval, u.ConnMaxLifetimeReapInterval)
-		assert.Zero(t, u.ConnMaxLifetimeJitter)
+		assert.Equal(t, DefaultConnMaxLifetimeJitter, u.ConnMaxLifetimeJitter)
 		assert.Zero(t, u.ReadTimeout)
 		assert.Zero(t, u.MaxRetries)
 		assert.Nil(t, u.TLSConfig)
@@ -71,6 +71,7 @@ func TestUniversalOptions(t *testing.T) {
 		assert.Equal(t, time.Duration(-1), u.WriteTimeout)
 		assert.Equal(t, time.Duration(-1), u.ConnMaxIdleTime)
 		assert.Zero(t, u.ConnMaxLifetime, "go-redis: never")
+		assert.Zero(t, u.ConnMaxLifetimeJitter, "nothing expires: no jitter")
 		assert.Zero(t, u.ConnMaxLifetimeReapInterval, "nothing expires: no reaper")
 		assert.Equal(t, -1, u.MaxRetries)
 	})
@@ -96,6 +97,52 @@ func TestUniversalOptions(t *testing.T) {
 		assert.Equal(t, 2, u.Protocol)
 		assert.Equal(t, "svc", u.ClientName)
 	})
+}
+
+func TestUniversalOptions_Jitter(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		cfg  Config
+		want time.Duration
+	}{
+		{name: "default", want: DefaultConnMaxLifetimeJitter},
+		{
+			name: "a tenth of a custom lifetime",
+			cfg:  Config{ConnMaxLifetime: 10 * time.Minute},
+			want: time.Minute,
+		},
+		{
+			name: "explicit",
+			cfg:  Config{ConnMaxLifetimeJitter: 5 * time.Second},
+			want: 5 * time.Second,
+		},
+		{
+			name: "explicit with a custom lifetime",
+			cfg:  Config{ConnMaxLifetime: 10 * time.Minute, ConnMaxLifetimeJitter: 5 * time.Second},
+			want: 5 * time.Second,
+		},
+		{name: "negative disables", cfg: Config{ConnMaxLifetimeJitter: -1}},
+		{name: "none without a lifetime", cfg: Config{ConnMaxLifetime: -1}},
+		{
+			name: "none without a lifetime even when set",
+			cfg:  Config{ConnMaxLifetime: -1, ConnMaxLifetimeJitter: time.Minute},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			tt.cfg.Addrs = []string{"a:6379"}
+
+			o := newOptions(nil)
+			u := o.universalOptions(tt.cfg)
+
+			assert.Equal(t, tt.want, u.ConnMaxLifetimeJitter)
+		})
+	}
 }
 
 func TestUniversalOptions_Reaper(t *testing.T) {

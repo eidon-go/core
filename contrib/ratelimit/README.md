@@ -204,13 +204,15 @@ cluster, Sentinel), **Redis ≥ 5**. No I/O in the constructor; the script is lo
 | `Timeout` | 100ms (`DefaultTimeout`); < 0: none | bounds one call to the store, so a Redis that hangs does not hold every request. A context deadline: go-redis honors it only with `ContextTimeoutEnabled` on the client — the redis module's `Client` turns it on; set it on a client of your own, or the client's `ReadTimeout` (3s by default) bounds the call instead. It includes getting a connection from the pool, a dial too (see below) |
 
 `Timeout` covers the whole call, including taking a connection from the pool — and, when the pool
-has no usable connection (an expired one is replaced lazily, or none is idle), dialing one: DNS,
-TCP, `HELLO`/`AUTH`. On Kubernetes the DNS lookup alone can take tens of milliseconds, so such a
-call can exceed 100ms and end in `ErrUnavailable` (fail-open lets the request through, fail-closed
-rejects it) while Redis itself is fast. With the redis module's `Client`, keep a connection warm:
-`MinIdleConns: 1` with the pool reaper on (`ConnMaxLifetimeReapInterval`, on by default), so
-expired connections are replaced in the background; or, for a single node behind a stable address
-(a Kubernetes Service), turn recycling off: `ConnMaxLifetime: -1, ConnMaxIdleTime: -1`.
+has no usable connection (it finds an expired one, or none is idle), dialing one: DNS, TCP,
+`HELLO`/`AUTH`. On Kubernetes the DNS lookup alone can take tens of milliseconds, so such a call can
+exceed 100ms and end in `ErrUnavailable` (fail-open lets the request through, fail-closed rejects
+it) while Redis itself is fast. The redis module's `Client` runs the pool reaper and spreads the
+expiries with a jitter by default, so expired connections are usually replaced in the background;
+a call may still find one before the reaper's next tick. Keep a warm floor with `MinIdleConns`
+(1 or more; a capacity decision, the default is 0) together with the jitter; or, for a single node
+behind a stable address (a Kubernetes Service), turn recycling off:
+`ConnMaxLifetime: -1, ConnMaxIdleTime: -1`.
 
 `Config.Validate` reports every problem at once (each wraps `rlredis.ErrInvalidConfig`).
 

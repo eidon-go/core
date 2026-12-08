@@ -27,12 +27,14 @@ type Config struct {
 	// WriteTimeout bound the call.
 	//
 	// Timeout includes getting a connection from the pool, and dialing one
-	// when the pool has none to give (an expired connection replaced lazily,
-	// or no idle one): DNS, TCP, HELLO/AUTH. For a tight Timeout keep a
-	// connection warm (on the redis module's Config: MinIdleConns: 1 with the
-	// pool reaper, ConnMaxLifetimeReapInterval, on), or, for a single node
-	// behind a stable address (a Kubernetes Service), turn recycling off
-	// (ConnMaxLifetime: -1, ConnMaxIdleTime: -1).
+	// when the pool has none to give (it finds an expired one, or no idle
+	// one): DNS, TCP, HELLO/AUTH. The redis module's Client runs the pool
+	// reaper with a lifetime jitter by default, so expired connections are
+	// usually replaced in the background; a call may still find one first.
+	// For a tight Timeout keep a warm floor (on the redis module's Config:
+	// MinIdleConns, a capacity decision, together with the jitter), or, for a
+	// single node behind a stable address (a Kubernetes Service), turn
+	// recycling off (ConnMaxLifetime: -1, ConnMaxIdleTime: -1).
 	Timeout time.Duration `json:"timeout" yaml:"timeout"`
 }
 

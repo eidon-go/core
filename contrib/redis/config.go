@@ -12,6 +12,15 @@ import (
 // a load balancer and follow a failover.
 const DefaultConnMaxLifetime = 30 * time.Minute
 
+// DefaultConnMaxLifetimeJitter is the default of Config.ConnMaxLifetimeJitter
+// with the default ConnMaxLifetime: a tenth of it, so that connections dialed
+// together (at startup, after a failover) do not expire together. With
+// another ConnMaxLifetime the default is a tenth of that one.
+const DefaultConnMaxLifetimeJitter = DefaultConnMaxLifetime / lifetimeJitterDivisor
+
+// lifetimeJitterDivisor makes the default jitter a tenth of the lifetime.
+const lifetimeJitterDivisor = 10
+
 // DefaultConnMaxLifetimeReapInterval is the default of
 // Config.ConnMaxLifetimeReapInterval while ConnMaxLifetime or ConnMaxIdleTime
 // is in effect: expired idle connections are closed, and the pool refilled
@@ -85,27 +94,33 @@ type Config struct {
 	// ConnMaxLifetime replaces connections older than this. Default 0:
 	// DefaultConnMaxLifetime; negative: never.
 	//
-	// Without the reaper (ConnMaxLifetimeReapInterval) an expired connection
-	// is replaced by the command that takes it from the pool: the dial (DNS,
-	// TCP, HELLO/AUTH) then runs within that command's deadline. For commands
-	// under a tight deadline keep a connection warm (MinIdleConns: 1 with the
-	// reaper on), or, for a single node behind a stable address (a Kubernetes
-	// Service), turn recycling off (ConnMaxLifetime: -1, ConnMaxIdleTime: -1).
+	// The reaper (ConnMaxLifetimeReapInterval) closes expired idle
+	// connections on its tick, so they are usually replaced in the
+	// background; a command may still find an expired one first (between two
+	// ticks, or one that expired while in use) and then dials the
+	// replacement (DNS, TCP, HELLO/AUTH) within its own deadline. For
+	// commands under a tight deadline keep a warm floor with MinIdleConns
+	// (a capacity decision, default 0) together with the jitter, or, for a
+	// single node behind a stable address (a Kubernetes Service), turn
+	// recycling off (ConnMaxLifetime: -1, ConnMaxIdleTime: -1).
 	ConnMaxLifetime time.Duration `json:"connMaxLifetime" yaml:"connMaxLifetime"`
 
 	// ConnMaxLifetimeJitter spreads the expiry of each connection by a random
-	// offset in [-jitter, +jitter] around ConnMaxLifetime, so that the
-	// connections of a process are not all replaced at once. Default 0: no
-	// jitter. go-redis caps it at ConnMaxLifetime.
+	// offset in [-jitter, +jitter] around ConnMaxLifetime, so that
+	// connections dialed together are not all replaced at once. Default 0: a
+	// tenth of ConnMaxLifetime (DefaultConnMaxLifetimeJitter with the default
+	// lifetime); negative: no jitter. No effect when ConnMaxLifetime is
+	// negative. go-redis caps it at ConnMaxLifetime.
 	ConnMaxLifetimeJitter time.Duration `json:"connMaxLifetimeJitter" yaml:"connMaxLifetimeJitter"`
 
 	// ConnMaxLifetimeReapInterval is how often a background reaper closes the
 	// idle connections past ConnMaxLifetime or ConnMaxIdleTime and refills
-	// the pool toward MinIdleConns, so that commands do not dial the
-	// replacements. Default 0: DefaultConnMaxLifetimeReapInterval, unless
-	// both ConnMaxLifetime and ConnMaxIdleTime are negative (nothing
-	// expires); negative: no reaper, expired connections are replaced by the
-	// command that finds them.
+	// the pool toward MinIdleConns. Expired connections are then usually
+	// replaced in the background, but a command may still find one before
+	// the next tick and dial the replacement itself. Default 0:
+	// DefaultConnMaxLifetimeReapInterval, unless both ConnMaxLifetime and
+	// ConnMaxIdleTime are negative (nothing expires); negative: no reaper,
+	// expired connections are replaced by the command that finds them.
 	ConnMaxLifetimeReapInterval time.Duration `json:"connMaxLifetimeReapInterval" yaml:"connMaxLifetimeReapInterval"`
 
 	// MaxRetries is how often go-redis retries a command after a network
@@ -154,7 +169,6 @@ func (c Config) Validate() error {
 		{"MinIdleConns", int64(c.MinIdleConns)},
 		{"DialTimeout", int64(c.DialTimeout)},
 		{"PoolTimeout", int64(c.PoolTimeout)},
-		{"ConnMaxLifetimeJitter", int64(c.ConnMaxLifetimeJitter)},
 		{"MinRetryBackoff", int64(c.MinRetryBackoff)},
 		{"MaxRetryBackoff", int64(c.MaxRetryBackoff)},
 	} {

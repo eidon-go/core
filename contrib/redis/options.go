@@ -197,22 +197,7 @@ func (o *options) universalOptions(cfg Config) *goredis.UniversalOptions {
 		ContextTimeoutEnabled: true,
 	}
 
-	switch {
-	case universal.ConnMaxLifetime == 0:
-		universal.ConnMaxLifetime = DefaultConnMaxLifetime
-	case universal.ConnMaxLifetime < 0:
-		universal.ConnMaxLifetime = 0 // go-redis: never
-	}
-
-	// ConnMaxIdleTime 0 is go-redis's 30m, so only -1 turns it off.
-	expires := universal.ConnMaxLifetime > 0 || universal.ConnMaxIdleTime >= 0
-
-	switch {
-	case universal.ConnMaxLifetimeReapInterval == 0 && expires:
-		universal.ConnMaxLifetimeReapInterval = DefaultConnMaxLifetimeReapInterval
-	case universal.ConnMaxLifetimeReapInterval < 0:
-		universal.ConnMaxLifetimeReapInterval = 0 // go-redis: no reaper
-	}
+	recycling(universal)
 
 	switch {
 	case o.tlsConfig != nil:
@@ -226,6 +211,34 @@ func (o *options) universalOptions(cfg Config) *goredis.UniversalOptions {
 	}
 
 	return universal
+}
+
+// recycling maps the Config values of the connection lifetime, its jitter
+// and the reaper interval (already copied into universal) to go-redis's.
+func recycling(universal *goredis.UniversalOptions) {
+	switch {
+	case universal.ConnMaxLifetime == 0:
+		universal.ConnMaxLifetime = DefaultConnMaxLifetime
+	case universal.ConnMaxLifetime < 0:
+		universal.ConnMaxLifetime = 0 // go-redis: never
+	}
+
+	switch {
+	case universal.ConnMaxLifetime == 0, universal.ConnMaxLifetimeJitter < 0:
+		universal.ConnMaxLifetimeJitter = 0 // go-redis: no jitter
+	case universal.ConnMaxLifetimeJitter == 0:
+		universal.ConnMaxLifetimeJitter = universal.ConnMaxLifetime / lifetimeJitterDivisor
+	}
+
+	// ConnMaxIdleTime 0 is go-redis's 30m, so only -1 turns it off.
+	expires := universal.ConnMaxLifetime > 0 || universal.ConnMaxIdleTime >= 0
+
+	switch {
+	case universal.ConnMaxLifetimeReapInterval == 0 && expires:
+		universal.ConnMaxLifetimeReapInterval = DefaultConnMaxLifetimeReapInterval
+	case universal.ConnMaxLifetimeReapInterval < 0:
+		universal.ConnMaxLifetimeReapInterval = 0 // go-redis: no reaper
+	}
 }
 
 // defaultTLS is the configuration of Config.TLS: the system roots, and the

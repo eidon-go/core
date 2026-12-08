@@ -59,8 +59,8 @@ address. Zero keeps go-redis's default; a negative value disables the feature wh
 | `PoolTimeout` | `ReadTimeout` + 1s (30s without one) | waiting for a free connection |
 | `ConnMaxIdleTime` | 30m; < 0: never | closes idle connections |
 | `ConnMaxLifetime` | 30m (`DefaultConnMaxLifetime`); < 0: never | replaces old connections (load balancers, failover); see [Connection recycling](#connection-recycling) |
-| `ConnMaxLifetimeJitter` | `0` | spreads each connection's expiry by a random offset in ±jitter around `ConnMaxLifetime` (capped at it), so the connections of a process are not replaced at once |
-| `ConnMaxLifetimeReapInterval` | 1m (`DefaultConnMaxLifetimeReapInterval`) while `ConnMaxLifetime` or `ConnMaxIdleTime` is in effect; < 0: off | background reaper: closes expired idle connections and refills the pool toward `MinIdleConns`, off the command path |
+| `ConnMaxLifetimeJitter` | a tenth of `ConnMaxLifetime` (3m, `DefaultConnMaxLifetimeJitter`, with the default lifetime); < 0: none; none when `ConnMaxLifetime` < 0 | spreads each connection's expiry by a random offset in ±jitter around `ConnMaxLifetime` (capped at it), so connections dialed together are not replaced at once |
+| `ConnMaxLifetimeReapInterval` | 1m (`DefaultConnMaxLifetimeReapInterval`) while `ConnMaxLifetime` or `ConnMaxIdleTime` is in effect; < 0: off | background reaper: on each tick closes expired idle connections and refills the pool toward `MinIdleConns`; a command may still find an expired one first and dial |
 | `MaxRetries` | 3; < 0: none | command retries after a network error |
 | `MinRetryBackoff`, `MaxRetryBackoff` | 10ms, 1s | wait between command retries |
 
@@ -82,18 +82,24 @@ can take tens of milliseconds, so a command under a tight deadline (the store ca
 `contrib/ratelimit/redis`, 100ms by default) can time out there although Redis is fast.
 
 The module therefore turns go-redis's reaper on (`ConnMaxLifetimeReapInterval`, 1m by default):
-expired idle connections are closed in the background and the pool is refilled toward
-`MinIdleConns`. For commands under a tight deadline:
+on each tick it closes the expired idle connections and refills the pool toward `MinIdleConns`.
+Expired connections are so usually replaced in the background, but not always: between two ticks
+a command may still find an expired connection first (or one that expired while in use) and dial
+the replacement on the request path. `ConnMaxLifetimeJitter` (by default a tenth of
+`ConnMaxLifetime`, 3m with the default 30m) spreads the expiries, so connections dialed together
+(at startup, after a failover) do not all expire on the same tick. For commands under a tight
+deadline:
 
-- keep a connection warm: `MinIdleConns: 1` (or more) with the reaper on — without idle
-  connections to refill, the next command still dials;
+- keep a warm floor: `MinIdleConns` (1 or more) together with the jitter — the reaper then
+  replaces the floor in the background. How many connections stay open is a capacity decision,
+  so the default stays 0; without idle connections to refill, the next command dials;
 - or, for a single node behind a stable address (a Kubernetes Service), turn recycling off:
   `ConnMaxLifetime: -1, ConnMaxIdleTime: -1`. Keep recycling behind a load balancer or with
   failover — that is what it is for.
 
-**Behavior change:** before `ConnMaxLifetimeReapInterval` existed the reaper was off (go-redis's
-default) and expired connections were replaced by commands; set `ConnMaxLifetimeReapInterval: -1`
-for that behavior.
+**Behavior change:** before `ConnMaxLifetimeReapInterval` and `ConnMaxLifetimeJitter` existed the
+reaper and the jitter were off (go-redis's defaults) and expired connections were replaced by
+commands; set `ConnMaxLifetimeReapInterval: -1` and `ConnMaxLifetimeJitter: -1` for that behavior.
 
 ## Options
 
