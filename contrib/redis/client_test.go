@@ -251,6 +251,57 @@ func TestClient_Lifecycle(t *testing.T) {
 	require.ErrorIs(t, client.Healthcheck(t.Context()), redis.ErrClosed)
 }
 
+func TestClient_TracingCaller(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name   string
+		opts   []redisotel.TracingOption
+		caller bool
+	}{
+		{name: "off by default"},
+		{name: "re-enabled", opts: []redisotel.TracingOption{redisotel.WithCallerEnabled(true)}, caller: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			server := miniredis.RunT(t)
+			spans := tracetest.NewInMemoryExporter()
+
+			client, err := redis.New(redis.Config{Addrs: []string{server.Addr()}}, quiet(),
+				redis.WithTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSyncer(spans))),
+				redis.WithTracingOptions(tt.opts...))
+			require.NoError(t, err)
+
+			t.Cleanup(func() { _ = client.Shutdown(context.WithoutCancel(t.Context())) })
+
+			require.NoError(t, client.Redis().Set(t.Context(), "k", "v", 0).Err())
+
+			var set *tracetest.SpanStub
+
+			for _, span := range spans.GetSpans() {
+				if span.Name == "set" {
+					set = &span
+				}
+			}
+
+			require.NotNil(t, set, "the command is traced")
+
+			hasCaller := false
+
+			for _, attr := range set.Attributes {
+				if attr.Key == "code.function" {
+					hasCaller = true
+				}
+			}
+
+			assert.Equal(t, tt.caller, hasCaller)
+		})
+	}
+}
+
 func TestClient_Name(t *testing.T) {
 	t.Parallel()
 

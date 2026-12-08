@@ -25,6 +25,14 @@ type Config struct {
 	// go-redis honors only with ContextTimeoutEnabled on the client (the redis
 	// module's Client turns it on); without it the client's ReadTimeout and
 	// WriteTimeout bound the call.
+	//
+	// Timeout includes getting a connection from the pool, and dialing one
+	// when the pool has none to give (an expired connection replaced lazily,
+	// or no idle one): DNS, TCP, HELLO/AUTH. For a tight Timeout keep a
+	// connection warm (on the redis module's Config: MinIdleConns: 1 with the
+	// pool reaper, ConnMaxLifetimeReapInterval, on), or, for a single node
+	// behind a stable address (a Kubernetes Service), turn recycling off
+	// (ConnMaxLifetime: -1, ConnMaxIdleTime: -1).
 	Timeout time.Duration `json:"timeout" yaml:"timeout"`
 }
 

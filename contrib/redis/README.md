@@ -58,7 +58,9 @@ address. Zero keeps go-redis's default; a negative value disables the feature wh
 | `WriteTimeout` | `ReadTimeout`; < 0: none | writing a command |
 | `PoolTimeout` | `ReadTimeout` + 1s (30s without one) | waiting for a free connection |
 | `ConnMaxIdleTime` | 30m; < 0: never | closes idle connections |
-| `ConnMaxLifetime` | 30m (`DefaultConnMaxLifetime`); < 0: never | replaces old connections (load balancers, failover) |
+| `ConnMaxLifetime` | 30m (`DefaultConnMaxLifetime`); < 0: never | replaces old connections (load balancers, failover); see [Connection recycling](#connection-recycling) |
+| `ConnMaxLifetimeJitter` | `0` | spreads each connection's expiry by a random offset in ±jitter around `ConnMaxLifetime` (capped at it), so the connections of a process are not replaced at once |
+| `ConnMaxLifetimeReapInterval` | 1m (`DefaultConnMaxLifetimeReapInterval`) while `ConnMaxLifetime` or `ConnMaxIdleTime` is in effect; < 0: off | background reaper: closes expired idle connections and refills the pool toward `MinIdleConns`, off the command path |
 | `MaxRetries` | 3; < 0: none | command retries after a network error |
 | `MinRetryBackoff`, `MaxRetryBackoff` | 10ms, 1s | wait between command retries |
 
@@ -71,6 +73,28 @@ is bounded by 5s: a cancelled `Start` (a signal during startup) returns within t
 `ContextTimeoutEnabled` off with a negative `ReadTimeout`, or setting `ReadTimeout` to -2, through
 `WithUniversalOptions` removes that bound: go-redis then reads without any deadline.
 
+### Connection recycling
+
+Connections expire after `ConnMaxLifetime` or `ConnMaxIdleTime`. Without the reaper go-redis notices
+only when a command takes the connection from the pool: that command closes it and dials a
+replacement (DNS, TCP, `HELLO`/`AUTH`) within its own deadline. On Kubernetes the DNS lookup alone
+can take tens of milliseconds, so a command under a tight deadline (the store calls of
+`contrib/ratelimit/redis`, 100ms by default) can time out there although Redis is fast.
+
+The module therefore turns go-redis's reaper on (`ConnMaxLifetimeReapInterval`, 1m by default):
+expired idle connections are closed in the background and the pool is refilled toward
+`MinIdleConns`. For commands under a tight deadline:
+
+- keep a connection warm: `MinIdleConns: 1` (or more) with the reaper on — without idle
+  connections to refill, the next command still dials;
+- or, for a single node behind a stable address (a Kubernetes Service), turn recycling off:
+  `ConnMaxLifetime: -1, ConnMaxIdleTime: -1`. Keep recycling behind a load balancer or with
+  failover — that is what it is for.
+
+**Behavior change:** before `ConnMaxLifetimeReapInterval` existed the reaper was off (go-redis's
+default) and expired connections were replaced by commands; set `ConnMaxLifetimeReapInterval: -1`
+for that behavior.
+
 ## Options
 
 | Option | Default | |
@@ -80,9 +104,17 @@ is bounded by 5s: a cancelled `Start` (a signal during startup) returns within t
 | `WithConnectRetry(retry.Policy)` | `retry.ConnectPolicy()` | the ping in `Start` |
 | `WithTracerProvider`, `WithMeterProvider` | otel globals at `New` | command spans; command and pool metrics |
 | `WithTelemetry(Telemetry)` | — | both providers, e.g. from the `otel` module's `Provider` |
-| `WithTracingOptions(...redisotel.TracingOption)` | — | e.g. `redisotel.WithDialFilter(true)` drops background dial spans, `WithDBStatement(false)` the arguments |
+| `WithTracingOptions(...redisotel.TracingOption)` | caller attributes off | applied after the module's defaults; e.g. `redisotel.WithDialFilter(true)` drops background dial spans, `WithDBStatement(false)` the arguments, `WithCallerEnabled(true)` turns the caller attributes back on (see below) |
 | `WithTLSConfig(*tls.Config)` | — | custom TLS (cloned); implies TLS |
 | `WithUniversalOptions(func(*goredis.UniversalOptions))` | — | anything `Config` does not cover (credentials provider, dialer, `RouteByLatency`, protocol, …) |
+
+Command spans carry no caller attributes (`code.function`, `code.filepath`, `code.lineno`) by
+default. redisotel takes the first stack frame outside go-redis, which for the commands of eidon-go
+components (the ping of `Start` and `Healthcheck`, every check of `contrib/ratelimit/redis`) is
+always their own wrapper — the same bytes on every span. For commands the application issues
+itself the caller can be useful (the parent span usually shows it too):
+`WithTracingOptions(redisotel.WithCallerEnabled(true))` turns it back on. **Behavior change:**
+redisotel's own default, which the module used before, is on.
 
 ## Lifecycle
 

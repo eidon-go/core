@@ -12,6 +12,12 @@ import (
 // a load balancer and follow a failover.
 const DefaultConnMaxLifetime = 30 * time.Minute
 
+// DefaultConnMaxLifetimeReapInterval is the default of
+// Config.ConnMaxLifetimeReapInterval while ConnMaxLifetime or ConnMaxIdleTime
+// is in effect: expired idle connections are closed, and the pool refilled
+// toward MinIdleConns, in the background instead of by the next command.
+const DefaultConnMaxLifetimeReapInterval = time.Minute
+
 // Config configures a Client. The zero value of a pool or timeout setting
 // keeps go-redis's default; a negative value disables the feature only
 // where the field says so.
@@ -78,7 +84,29 @@ type Config struct {
 
 	// ConnMaxLifetime replaces connections older than this. Default 0:
 	// DefaultConnMaxLifetime; negative: never.
+	//
+	// Without the reaper (ConnMaxLifetimeReapInterval) an expired connection
+	// is replaced by the command that takes it from the pool: the dial (DNS,
+	// TCP, HELLO/AUTH) then runs within that command's deadline. For commands
+	// under a tight deadline keep a connection warm (MinIdleConns: 1 with the
+	// reaper on), or, for a single node behind a stable address (a Kubernetes
+	// Service), turn recycling off (ConnMaxLifetime: -1, ConnMaxIdleTime: -1).
 	ConnMaxLifetime time.Duration `json:"connMaxLifetime" yaml:"connMaxLifetime"`
+
+	// ConnMaxLifetimeJitter spreads the expiry of each connection by a random
+	// offset in [-jitter, +jitter] around ConnMaxLifetime, so that the
+	// connections of a process are not all replaced at once. Default 0: no
+	// jitter. go-redis caps it at ConnMaxLifetime.
+	ConnMaxLifetimeJitter time.Duration `json:"connMaxLifetimeJitter" yaml:"connMaxLifetimeJitter"`
+
+	// ConnMaxLifetimeReapInterval is how often a background reaper closes the
+	// idle connections past ConnMaxLifetime or ConnMaxIdleTime and refills
+	// the pool toward MinIdleConns, so that commands do not dial the
+	// replacements. Default 0: DefaultConnMaxLifetimeReapInterval, unless
+	// both ConnMaxLifetime and ConnMaxIdleTime are negative (nothing
+	// expires); negative: no reaper, expired connections are replaced by the
+	// command that finds them.
+	ConnMaxLifetimeReapInterval time.Duration `json:"connMaxLifetimeReapInterval" yaml:"connMaxLifetimeReapInterval"`
 
 	// MaxRetries is how often go-redis retries a command after a network
 	// error (milliseconds apart; the connection at Start is retried by
@@ -126,6 +154,7 @@ func (c Config) Validate() error {
 		{"MinIdleConns", int64(c.MinIdleConns)},
 		{"DialTimeout", int64(c.DialTimeout)},
 		{"PoolTimeout", int64(c.PoolTimeout)},
+		{"ConnMaxLifetimeJitter", int64(c.ConnMaxLifetimeJitter)},
 		{"MinRetryBackoff", int64(c.MinRetryBackoff)},
 		{"MaxRetryBackoff", int64(c.MaxRetryBackoff)},
 	} {
