@@ -177,14 +177,9 @@ func TestMetrics(t *testing.T) {
 	t.Parallel()
 
 	reader := sdkmetric.NewManualReader()
-	srv := miniredis.RunT(t)
+	provider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
 
-	client := goredis.NewClient(&goredis.Options{Addr: srv.Addr(), MaxRetries: -1})
-
-	t.Cleanup(func() { _ = client.Close() })
-
-	limiter, err := New(client, Config{Prefix: "test", Timeout: 0},
-		WithMeterProvider(sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))))
+	limiter, err := New(newTestClient(t), Config{Prefix: "test", Timeout: 0}, WithMeterProvider(provider))
 	require.NoError(t, err)
 
 	ctx := t.Context()
@@ -194,7 +189,17 @@ func TestMetrics(t *testing.T) {
 		require.NoError(t, err)
 	}
 
-	srv.Close()
+	// A store that drops every connection, on a listener held until the end of
+	// the test: no other test can take its port.
+	down := goredis.NewClient(&goredis.Options{
+		Addr:       fakeStore(t, func(conn net.Conn) { _ = conn.Close() }),
+		MaxRetries: -1,
+	})
+
+	t.Cleanup(func() { _ = down.Close() })
+
+	limiter, err = New(down, Config{Prefix: "test", Timeout: 0}, WithMeterProvider(provider))
+	require.NoError(t, err)
 
 	_, err = limiter.Allow(ctx, "login", "a@example.com", ratelimit.PerHour(1))
 	require.ErrorIs(t, err, ratelimit.ErrUnavailable)
