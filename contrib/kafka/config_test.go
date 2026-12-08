@@ -2,6 +2,7 @@ package kafka_test
 
 import (
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -81,6 +82,19 @@ func TestConsumerConfig_Validate(t *testing.T) {
 			name:    "no topics",
 			mutate:  func(c *kafka.ConsumerConfig) { c.Topics = nil },
 			wantErr: []string{"topics must not be empty"},
+		},
+		{
+			name:   "revoke timeout",
+			mutate: func(c *kafka.ConsumerConfig) { c.RevokeTimeout = 5 * time.Second },
+		},
+		{
+			name:   "revoke timeout longer than half the rebalance timeout: capped, not rejected",
+			mutate: func(c *kafka.ConsumerConfig) { c.RevokeTimeout = time.Hour },
+		},
+		{
+			name:    "negative revoke timeout",
+			mutate:  func(c *kafka.ConsumerConfig) { c.RevokeTimeout = -time.Second },
+			wantErr: []string{"revokeTimeout must not be negative, got -1s"},
 		},
 	}
 

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1061,13 +1062,16 @@ func TestConsumer_RevokeLeavesBehindAHandlerThatIgnoresItsContext(t *testing.T) 
 	require.NoError(t, stopSecond())
 	require.NoError(t, stopFirst())
 
-	assert.Positive(t, logs.count("kafka revoke left behind handlers that ignore their context"))
+	assert.Positive(t, logs.count(leftBehindLog))
 }
 
-// logRecorder is a slog.Handler that keeps the messages logged.
+const leftBehindLog = "kafka revoke left behind handlers that did not return within the revoke budget"
+
+// logRecorder is a slog.Handler that keeps the records logged.
 type logRecorder struct {
 	mu   sync.Mutex
 	msgs []string
+	recs []slog.Record
 }
 
 func (*logRecorder) Enabled(context.Context, slog.Level) bool { return true }
@@ -1077,6 +1081,7 @@ func (l *logRecorder) Handle(_ context.Context, r slog.Record) error {
 	defer l.mu.Unlock()
 
 	l.msgs = append(l.msgs, r.Message)
+	l.recs = append(l.recs, r.Clone())
 
 	return nil
 }
@@ -1098,6 +1103,30 @@ func (l *logRecorder) count(msg string) int {
 	}
 
 	return n
+}
+
+// last returns the last record logged with msg and its attributes.
+func (l *logRecorder) last(msg string) (slog.Record, map[string]slog.Value, bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	for _, r := range slices.Backward(l.recs) {
+		if r.Message != msg {
+			continue
+		}
+
+		attrs := map[string]slog.Value{}
+
+		r.Attrs(func(a slog.Attr) bool {
+			attrs[a.Key] = a.Value
+
+			return true
+		})
+
+		return r, attrs, true
+	}
+
+	return slog.Record{}, nil, false
 }
 
 const unhandledCommitLog = "kafka revoke committed the first unhandled offset of a partition with no commit"
@@ -1444,4 +1473,188 @@ func TestConsumer_RevokeCommitsOnlyThePartitionsWithoutACommit(t *testing.T) {
 	assert.Equal(t, 2, rec.callsOf(f.of(0)), "handled again from the commit")
 	assert.Equal(t, 2, rec.callsOf(f.of(1)), "handled again from the committed first unhandled offset")
 	assert.Equal(t, 1, logs.count(unhandledCommitLog), "partition 0 keeps its commit")
+}
+
+const revokeDoneLog = "kafka revoke done"
+
+// With a short RevokeTimeout, a cooperative revoke whose handler waits for
+// its context ends within RevokeTimeout (the cancel comes at two thirds of
+// it), not at half the rebalance timeout (30s by default, beyond waitFor):
+// the partition the member keeps is polled again, and a record produced to
+// it after the cancel is handled by the member. The message in flight on the
+// revoked partition comes again at its next owner, and the revoke is logged
+// at Info.
+func TestConsumer_RevokeTimeoutShortensTheStall(t *testing.T) {
+	t.Parallel()
+
+	// Cancel at 1s; the handler has 500ms more before it would be left behind.
+	const revokeTimeout = 1500 * time.Millisecond
+
+	brokers := twoPartitionGroup(t)
+	cfg := consumerConfig(brokers)
+	cfg.Concurrency = 2 // the first records of both partitions are in flight at once
+	cfg.RevokeTimeout = revokeTimeout
+
+	f := newFirsts()
+	cancelled := [2]chan struct{}{make(chan struct{}), make(chan struct{})}
+	released := make(chan struct{})
+	first := newRecorder()
+	first.seen = make(chan string, 1000)
+	first.handle = func(ctx context.Context, msg *kafka.Message, call int) error {
+		if !f.isFirst(msg) || call > 1 {
+			return nil
+		}
+
+		select {
+		case <-ctx.Done(): // the revoked partition: only the cancel ends it
+			close(cancelled[msg.Partition])
+
+			return ctx.Err()
+		case <-released: // the retained one, once the other was cancelled
+			return nil
+		}
+	}
+
+	logs := &logRecorder{}
+
+	_, stopFirst := startConsumer(t, cfg, first, groupOpts(), kafka.WithLogger(slog.New(logs)))
+	produceUntil(t, brokers, 0, "p0-", f.entered[0])
+	produceUntil(t, brokers, 1, "p1-", f.entered[1])
+
+	second := newRecorder()
+	second.seen = make(chan string, 1000)
+	_, stopSecond := startConsumer(t, cfg, second, groupOpts())
+
+	var revoked int32
+
+	select {
+	case <-cancelled[0]:
+	case <-cancelled[1]:
+		revoked = 1
+	case <-time.After(waitFor):
+		require.FailNow(t, "no handler cancelled")
+	}
+
+	close(released)
+
+	retained := 1 - revoked
+	produceTo(t, brokers, retained, "fresh")
+	first.waitSeen(t, "fresh") // polled after the revoke
+	second.waitSeen(t, f.of(revoked))
+
+	rec, attrs, ok := logs.last(revokeDoneLog)
+	require.True(t, ok)
+
+	require.NoError(t, stopSecond())
+	require.NoError(t, stopFirst())
+
+	assert.Equal(t, slog.LevelInfo, rec.Level, "a handler was cancelled")
+	assert.GreaterOrEqual(t, attrs["duration"].Duration(), revokeTimeout*2/3, "waited until the cancel")
+	assert.Less(t, attrs["duration"].Duration(), 5*time.Second, "RevokeTimeout plus the commit")
+	assert.Equal(t, int64(1), attrs["partitions"].Int64())
+	assert.Equal(t, int64(1), attrs["cancelled"].Int64())
+	assert.Equal(t, int64(0), attrs["left_behind"].Int64())
+}
+
+// With a short RevokeTimeout a handler that ignores its context is left
+// behind at RevokeTimeout, not at three quarters of the rebalance timeout
+// (45s by default): the message is handled again meanwhile, by whichever
+// member the eager rebalance gives the partition to — maybe the first one
+// again, with a new worker — while the first call still blocks.
+func TestConsumer_RevokeTimeoutLeavesBehindAHandlerThatIgnoresItsContext(t *testing.T) {
+	t.Parallel()
+
+	brokers := newCluster(t, testTopic)
+	produce(t, brokers, testTopic, "a")
+
+	testCtx := t.Context()
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	rec := newRecorder()
+	rec.handle = func(_ context.Context, _ *kafka.Message, call int) error {
+		if call == 1 {
+			close(entered)
+
+			select { // not the handler's ctx
+			case <-release:
+			case <-testCtx.Done():
+			}
+		}
+
+		return nil
+	}
+
+	cfg := consumerConfig(brokers)
+	cfg.RevokeTimeout = 150 * time.Millisecond
+	logs := &logRecorder{}
+
+	_, stopFirst := startConsumer(t, cfg, rec, rebalanceOpts(), kafka.WithLogger(slog.New(logs)))
+	receive(t, entered)
+
+	_, stopSecond := startConsumer(t, cfg, rec, rebalanceOpts())
+
+	rec.waitSeen(t, "a") // the second call: the first one still blocks
+
+	logged, attrs, ok := logs.last(revokeDoneLog)
+	require.True(t, ok)
+
+	close(release)
+	require.NoError(t, stopSecond())
+	require.NoError(t, stopFirst())
+
+	assert.Equal(t, slog.LevelInfo, logged.Level)
+	assert.Equal(t, int64(1), attrs["left_behind"].Int64())
+	assert.Positive(t, logs.count(leftBehindLog))
+}
+
+// A RevokeTimeout longer than three quarters of the rebalance timeout is
+// capped there, with a warning at Start: the revoke cancels a handler that
+// waits for its context at half the rebalance timeout, not after an hour.
+func TestConsumer_RevokeTimeoutIsCappedByTheRebalanceTimeout(t *testing.T) {
+	t.Parallel()
+
+	const rebalanceTimeout = 2 * time.Second // cap 1.5s, cancel at 1s
+
+	brokers := newCluster(t, testTopic)
+	produce(t, brokers, testTopic, "a")
+
+	entered := make(chan struct{})
+	cancelled := make(chan struct{})
+	rec := newRecorder()
+	rec.handle = func(ctx context.Context, _ *kafka.Message, call int) error {
+		if call == 1 {
+			close(entered)
+			<-ctx.Done() // a handler that only the cancel ends
+			close(cancelled)
+
+			return ctx.Err()
+		}
+
+		return nil
+	}
+
+	cfg := consumerConfig(brokers)
+	cfg.RevokeTimeout = time.Hour
+	opts := []kafka.Option{groupOpts(kgo.Balancers(kgo.RangeBalancer()), kgo.RebalanceTimeout(rebalanceTimeout))}
+	logs := &logRecorder{}
+
+	_, stopFirst := startConsumer(t, cfg, rec, append(opts, kafka.WithLogger(slog.New(logs)))...)
+	receive(t, entered)
+
+	_, stopSecond := startConsumer(t, cfg, rec, opts...)
+
+	receive(t, cancelled)
+	rec.waitSeen(t, "a")
+
+	logged, attrs, ok := logs.last(revokeDoneLog)
+	require.True(t, ok)
+
+	require.NoError(t, stopSecond())
+	require.NoError(t, stopFirst())
+
+	assert.Equal(t, 1, logs.count("kafka revoke timeout capped at three quarters of the rebalance timeout"))
+	assert.Equal(t, slog.LevelInfo, logged.Level)
+	assert.Equal(t, int64(1), attrs["cancelled"].Int64())
+	assert.GreaterOrEqual(t, attrs["duration"].Duration(), rebalanceTimeout/2)
+	assert.Less(t, attrs["duration"].Duration(), rebalanceTimeout*3/4+2*time.Second)
 }

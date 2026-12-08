@@ -11,8 +11,13 @@ import (
 
 	"github.com/twmb/franz-go/pkg/kgo"
 	"github.com/twmb/franz-go/plugin/kotel"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/baggage"
 	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/metric"
+	"go.opentelemetry.io/otel/metric/noop"
+	semconv "go.opentelemetry.io/otel/semconv/v1.40.0"
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/eidon-go/core/consume"
@@ -62,6 +67,10 @@ type Consumer struct {
 	proc    consume.Processor[record]
 	tracer  *kotel.Tracer
 	maxPoll int
+
+	// revokeDuration records how long each revoke took (onRevoked).
+	revokeDuration metric.Float64Histogram
+	revokeAttrs    attribute.Set
 
 	// concurrency is how many partitions are handled at once (at least 1).
 	concurrency int
@@ -119,6 +128,9 @@ func NewConsumer(cfg ConsumerConfig, handler Handler, onError ErrorHandler, opts
 		tracer:      tracer,
 		maxPoll:     maxPoll,
 		concurrency: max(cfg.Concurrency, 1),
+
+		revokeDuration: revokeHistogram(o.meterProvider),
+		revokeAttrs:    revokeAttributes(cfg.Group),
 	}
 	c.proc = newProcessor(handler, onError, &o, c.observe)
 
@@ -152,7 +164,19 @@ func (c *Consumer) Name() string { return c.name }
 // the retries. It returns ErrClosed after Shutdown and ErrAlreadyStarted when
 // called twice. Implements lifecycle.Starter.
 func (c *Consumer) Start(ctx context.Context) error {
-	return c.lazy.start(ctx, c.connect)
+	if err := c.lazy.start(ctx, c.connect); err != nil {
+		return err
+	}
+
+	if client := c.lazy.get(); client != nil {
+		limit := maxRevokeTimeout(rebalanceTimeout(client))
+		if c.cfg.RevokeTimeout > limit {
+			c.logger.WarnContext(ctx, "kafka revoke timeout capped at three quarters of the rebalance timeout",
+				slog.Duration("revoke_timeout", c.cfg.RevokeTimeout), slog.Duration("budget", limit))
+		}
+	}
+
+	return nil
 }
 
 // Run consumes until the consumer is stopped — ctx cancelled or Shutdown
@@ -234,8 +258,16 @@ func (c *Consumer) Resume() {
 // A revoked partition the group has no commit for gets its first unhandled
 // offset committed (see markUnhandled), so that its next owner reads the
 // records this member fetched and did not finish.
+//
+// Polls wait for it (BlockRebalanceOnPoll), so its duration, logged and
+// recorded as kafka.consumer.revoke.duration, is how long the member polled
+// none of its partitions. The revoke of leaving the group at the end, when
+// no loop runs any more, is not observed.
 func (c *Consumer) onRevoked(ctx context.Context, client *kgo.Client, revoked map[string][]int32) {
-	unhandled := markUnhandled(client, c.stopPartitions(ctx, client, revoked))
+	start := time.Now()
+	hasRun := c.currentRun() != nil
+	stopped, stats := c.stopPartitions(ctx, client, revoked)
+	unhandled := markUnhandled(client, stopped)
 
 	if err := client.CommitMarkedOffsets(ctx); err != nil {
 		attrs := []any{slog.Any("error", err)}
@@ -257,6 +289,54 @@ func (c *Consumer) onRevoked(ctx context.Context, client *kgo.Client, revoked ma
 	}
 
 	c.resumePaused(client, revoked)
+
+	if hasRun || stats.workers > 0 {
+		c.observeRevoke(ctx, revoked, stats, time.Since(start))
+	}
+}
+
+// slowRevoke is the revoke duration from which the revoke is logged at Info
+// rather than Debug.
+const slowRevoke = time.Second
+
+// observeRevoke records the duration of a revoke and logs it: at Info when
+// it was slow or ran out of its budget, at Debug otherwise. A revoke of no
+// partitions (franz-go calls onRevoked on every cooperative rebalance) is
+// left out.
+func (c *Consumer) observeRevoke(
+	ctx context.Context,
+	revoked map[string][]int32,
+	stats revokeStats,
+	took time.Duration,
+) {
+	partitions := countPartitions(revoked)
+	if partitions == 0 {
+		return
+	}
+
+	c.revokeDuration.Record(ctx, took.Seconds(), metric.WithAttributeSet(c.revokeAttrs))
+
+	level := slog.LevelDebug
+	if took >= slowRevoke || stats.cancelled > 0 || stats.leftBehind > 0 {
+		level = slog.LevelInfo
+	}
+
+	c.logger.Log(ctx, level, "kafka revoke done",
+		slog.Duration("duration", took),
+		slog.Int("partitions", partitions),
+		slog.Int("workers", stats.workers),
+		slog.Int("cancelled", stats.cancelled),
+		slog.Int("left_behind", stats.leftBehind))
+}
+
+// countPartitions returns the number of partitions in partitions.
+func countPartitions(partitions map[string][]int32) int {
+	n := 0
+	for _, ps := range partitions {
+		n += len(ps)
+	}
+
+	return n
 }
 
 // markUnhandled marks for commit the first unhandled offsets of the revoked
@@ -310,24 +390,38 @@ func partitionsOf(offsets map[string]map[int32]kgo.EpochOffset) map[string][]int
 // kicked out of the group, its session expired): like onRevoked, without
 // any commit, of the handled messages or of the first unhandled offsets —
 // another member may own them already. kgo's default does
-// nothing, so the workers of the lost partitions would go on.
+// nothing, so the workers of the lost partitions would go on. It is logged
+// at Warn (not recorded in kafka.consumer.revoke.duration).
 func (c *Consumer) onLost(ctx context.Context, client *kgo.Client, lost map[string][]int32) {
-	c.stopPartitions(ctx, client, lost)
+	start := time.Now()
+	_, stats := c.stopPartitions(ctx, client, lost)
 	c.resumePaused(client, lost)
+
+	if countPartitions(lost) == 0 {
+		return
+	}
+
+	c.logger.WarnContext(ctx, "kafka partitions lost",
+		slog.Duration("duration", time.Since(start)),
+		slog.Int("partitions", countPartitions(lost)),
+		slog.Int("workers", stats.workers),
+		slog.Int("cancelled", stats.cancelled),
+		slog.Int("left_behind", stats.leftBehind))
 }
 
-// stopPartitions stops the workers of partitions, if a loop runs, and
-// returns their first unhandled offsets (see run.revoke).
+// stopPartitions stops the workers of partitions, if a loop runs, within
+// the budget of ConsumerConfig.RevokeTimeout, and returns their first
+// unhandled offsets (see run.revoke).
 func (c *Consumer) stopPartitions(
 	ctx context.Context,
 	client *kgo.Client,
 	partitions map[string][]int32,
-) map[string]map[int32]kgo.EpochOffset {
+) (map[string]map[int32]kgo.EpochOffset, revokeStats) {
 	if r := c.currentRun(); r != nil {
-		return r.revoke(ctx, partitions, rebalanceTimeout(client))
+		return r.revoke(ctx, partitions, newRevokeBudget(c.cfg.RevokeTimeout, rebalanceTimeout(client)))
 	}
 
-	return nil
+	return nil, revokeStats{} //nolint:exhaustruct_v5 // nothing stopped
 }
 
 // resumePaused resumes the partitions among partitions that an
@@ -506,6 +600,43 @@ func fatalFetchError(fetches kgo.Fetches) error {
 	})
 
 	return fatal
+}
+
+// instrumentationName is the meter name of the module's own metrics; the
+// client's come from kotel.
+const instrumentationName = "github.com/eidon-go/core/contrib/kafka"
+
+// revokeDurationMetric is the histogram of the revoke durations.
+const revokeDurationMetric = "kafka.consumer.revoke.duration"
+
+// revokeDurationBuckets are the bucket boundaries of revokeDurationMetric,
+// in seconds: from a revoke with nothing in flight up to three quarters of a
+// 60s rebalance timeout and beyond.
+var revokeDurationBuckets = []float64{ //nolint:gochecknoglobals // read-only
+	0.01, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 20, 30, 45, 60,
+}
+
+// revokeAttributes are the attributes of revokeDurationMetric for group.
+func revokeAttributes(group string) attribute.Set {
+	return attribute.NewSet(semconv.MessagingSystemKafka, semconv.MessagingConsumerGroupName(group))
+}
+
+// revokeHistogram creates revokeDurationMetric, a no-op one if the meter
+// fails (the error goes to otel.Handle).
+func revokeHistogram(provider metric.MeterProvider) metric.Float64Histogram {
+	h, err := provider.Meter(instrumentationName).Float64Histogram(revokeDurationMetric,
+		metric.WithUnit("s"),
+		metric.WithDescription("How long a revoke took: the stop of the revoked partitions' "+
+			"workers plus the commit. The member polls no records meanwhile."),
+		metric.WithExplicitBucketBoundaries(revokeDurationBuckets...),
+	)
+	if err != nil || h == nil {
+		otel.Handle(err)
+
+		return noop.Float64Histogram{} //nolint:exhaustruct_v5 // the embedded interface is unused
+	}
+
+	return h
 }
 
 // defaultRebalanceTimeout is franz-go's kgo.RebalanceTimeout.
