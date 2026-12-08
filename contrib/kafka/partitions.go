@@ -349,19 +349,26 @@ type revokeBudget struct {
 }
 
 // newRevokeBudget returns the budget for ConsumerConfig.RevokeTimeout: the
-// handlers are cancelled after revokeTimeout, capped at half the rebalance
-// timeout (also the default, for zero), and left behind half of that later,
-// so at three quarters of the rebalance timeout at the most.
+// workers are left behind after revokeTimeout, capped at maxRevokeTimeout
+// (also the default, for zero), and their handlers are cancelled at two
+// thirds of it — by default at half and three quarters of the rebalance
+// timeout.
 func newRevokeBudget(revokeTimeout, rebalanceTimeout time.Duration) revokeBudget {
-	cancelAfter := rebalanceTimeout / 2 //nolint:mnd // half
+	abandonAfter := maxRevokeTimeout(rebalanceTimeout)
 	if revokeTimeout > 0 {
-		cancelAfter = min(revokeTimeout, cancelAfter)
+		abandonAfter = min(revokeTimeout, abandonAfter)
 	}
 
 	return revokeBudget{
-		cancelAfter:  cancelAfter,
-		abandonAfter: cancelAfter + cancelAfter/2,
+		cancelAfter:  abandonAfter * 2 / 3, //nolint:mnd // two thirds
+		abandonAfter: abandonAfter,
 	}
+}
+
+// maxRevokeTimeout is the cap of ConsumerConfig.RevokeTimeout: three
+// quarters of the rebalance timeout, so that the member rejoins in time.
+func maxRevokeTimeout(rebalanceTimeout time.Duration) time.Duration {
+	return rebalanceTimeout * 3 / 4 //nolint:mnd // three quarters
 }
 
 // revokeStats counts the workers a revoke stopped, those whose handlers'
@@ -408,7 +415,8 @@ func (r *run) stopAll() {
 // (by default half the rebalance timeout), and after budget.abandonAfter
 // (three quarters) the workers still running — handlers that ignore their
 // context — are fenced and left behind: whatever they finish is neither
-// committed nor paused, and the message comes again at the next owner. It
+// committed nor paused, and the message comes again at the next owner,
+// possibly while the handler left behind still runs. It
 // resumes the partitions the backpressure paused, since franz-go keeps a
 // pause across rebalances.
 func (r *run) stopPartitions(ctx context.Context, parts []*partition, budget revokeBudget) revokeStats {
@@ -476,7 +484,9 @@ func (r *run) awaitStopped(ctx context.Context, parts []*partition, budget revok
 	case <-cancelAt.C:
 		stats.cancelled = running(parts)
 		r.c.logger.WarnContext(ctx, "kafka revoke ran out of its budget, cancelling the handlers",
-			slog.Duration("budget", budget.cancelAfter), slog.Int("workers", stats.cancelled))
+			slog.Duration("budget", budget.cancelAfter),
+			slog.Duration("revoke_timeout", r.c.cfg.RevokeTimeout),
+			slog.Int("workers", stats.cancelled))
 
 		for _, p := range parts {
 			p.cancelWork()
@@ -485,13 +495,20 @@ func (r *run) awaitStopped(ctx context.Context, parts []*partition, budget revok
 		select {
 		case <-done:
 		case <-abandonAt.C:
-			stats.leftBehind = running(parts)
-			r.c.logger.ErrorContext(ctx, "kafka revoke left behind handlers that ignore their context",
-				slog.Duration("budget", budget.abandonAfter), slog.Int("workers", stats.leftBehind))
-
 			for _, p := range parts {
 				p.fence()
 			}
+
+			// Counted after the fence: a worker that returned before it is
+			// not left behind.
+			stats.leftBehind = running(parts)
+			r.c.logger.ErrorContext(
+				ctx,
+				"kafka revoke left behind handlers that did not return within the revoke budget",
+				slog.Duration("budget", budget.abandonAfter),
+				slog.Duration("revoke_timeout", r.c.cfg.RevokeTimeout),
+				slog.Int("workers", stats.leftBehind),
+			)
 		}
 	}
 

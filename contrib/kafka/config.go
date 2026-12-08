@@ -115,18 +115,19 @@ type ConsumerConfig struct {
 	Concurrency int `json:"concurrency" yaml:"concurrency"`
 
 	// RevokeTimeout bounds how long a rebalance waits for the messages in
-	// flight of the partitions it takes away, during which the member
-	// fetches none of its partitions (see "Rebalances" in the README). When
-	// it elapses, the context of those handlers is cancelled; the ones still
-	// running half of RevokeTimeout later — handlers that ignore their
-	// context — are left behind: whatever they finish is neither marked nor
-	// committed, and the message comes again at the partition's next owner.
-	// A shorter timeout shortens the stall and redelivers more. It is capped
-	// at half of kgo.RebalanceTimeout (60s by default, set through
-	// WithKgoOpts), so that the wait stays within three quarters of it and
-	// the member is not kicked out of the group. Default (0): the cap — the
-	// handlers are cancelled at half of the rebalance timeout and left
-	// behind at three quarters.
+	// flight of the partitions it takes away, during which the member polls
+	// none of its partitions (see "Rebalances" in the README): the wait never
+	// exceeds RevokeTimeout (plus the commit that follows). At two thirds of
+	// it the context of those handlers is cancelled; the ones still running
+	// at RevokeTimeout — handlers that ignore their context — are left
+	// behind: whatever they finish is neither marked nor committed, and the
+	// message comes again at the partition's next owner, possibly while the
+	// handler left behind still runs. A shorter timeout shortens the stall
+	// and redelivers more. It is capped at three quarters of
+	// kgo.RebalanceTimeout (60s by default, set through WithKgoOpts), so that
+	// the member is not kicked out of the group. Default (0): the cap, 45s
+	// by default — the handlers are cancelled at half of the rebalance
+	// timeout.
 	RevokeTimeout time.Duration `json:"revokeTimeout" yaml:"revokeTimeout"`
 }
 

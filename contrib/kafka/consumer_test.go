@@ -1062,8 +1062,10 @@ func TestConsumer_RevokeLeavesBehindAHandlerThatIgnoresItsContext(t *testing.T) 
 	require.NoError(t, stopSecond())
 	require.NoError(t, stopFirst())
 
-	assert.Positive(t, logs.count("kafka revoke left behind handlers that ignore their context"))
+	assert.Positive(t, logs.count(leftBehindLog))
 }
+
+const leftBehindLog = "kafka revoke left behind handlers that did not return within the revoke budget"
 
 // logRecorder is a slog.Handler that keeps the records logged.
 type logRecorder struct {
@@ -1476,15 +1478,17 @@ func TestConsumer_RevokeCommitsOnlyThePartitionsWithoutACommit(t *testing.T) {
 const revokeDoneLog = "kafka revoke done"
 
 // With a short RevokeTimeout, a cooperative revoke whose handler waits for
-// its context ends soon after RevokeTimeout, not at half the rebalance
-// timeout (30s by default, beyond waitFor): the partition the member keeps
-// is polled again, and a record produced to it after the cancel is handled
-// by the member. The message in flight on the revoked partition comes again
-// at its next owner, and the revoke is logged at Info.
+// its context ends within RevokeTimeout (the cancel comes at two thirds of
+// it), not at half the rebalance timeout (30s by default, beyond waitFor):
+// the partition the member keeps is polled again, and a record produced to
+// it after the cancel is handled by the member. The message in flight on the
+// revoked partition comes again at its next owner, and the revoke is logged
+// at Info.
 func TestConsumer_RevokeTimeoutShortensTheStall(t *testing.T) {
 	t.Parallel()
 
-	const revokeTimeout = 200 * time.Millisecond
+	// Cancel at 1s; the handler has 500ms more before it would be left behind.
+	const revokeTimeout = 1500 * time.Millisecond
 
 	brokers := twoPartitionGroup(t)
 	cfg := consumerConfig(brokers)
@@ -1545,17 +1549,18 @@ func TestConsumer_RevokeTimeoutShortensTheStall(t *testing.T) {
 	require.NoError(t, stopFirst())
 
 	assert.Equal(t, slog.LevelInfo, rec.Level, "a handler was cancelled")
-	assert.GreaterOrEqual(t, attrs["duration"].Duration(), revokeTimeout)
-	assert.Less(t, attrs["duration"].Duration(), 5*time.Second, "RevokeTimeout and its grace plus the commit")
+	assert.GreaterOrEqual(t, attrs["duration"].Duration(), revokeTimeout*2/3, "waited until the cancel")
+	assert.Less(t, attrs["duration"].Duration(), 5*time.Second, "RevokeTimeout plus the commit")
 	assert.Equal(t, int64(1), attrs["partitions"].Int64())
 	assert.Equal(t, int64(1), attrs["cancelled"].Int64())
 	assert.Equal(t, int64(0), attrs["left_behind"].Int64())
 }
 
 // With a short RevokeTimeout a handler that ignores its context is left
-// behind half of RevokeTimeout after the cancel, not at three quarters of
-// the rebalance timeout (45s by default): the partition's next owner
-// handles the message meanwhile.
+// behind at RevokeTimeout, not at three quarters of the rebalance timeout
+// (45s by default): the message is handled again meanwhile, by whichever
+// member the eager rebalance gives the partition to — maybe the first one
+// again, with a new worker — while the first call still blocks.
 func TestConsumer_RevokeTimeoutLeavesBehindAHandlerThatIgnoresItsContext(t *testing.T) {
 	t.Parallel()
 
@@ -1580,7 +1585,7 @@ func TestConsumer_RevokeTimeoutLeavesBehindAHandlerThatIgnoresItsContext(t *test
 	}
 
 	cfg := consumerConfig(brokers)
-	cfg.RevokeTimeout = 100 * time.Millisecond
+	cfg.RevokeTimeout = 150 * time.Millisecond
 	logs := &logRecorder{}
 
 	_, stopFirst := startConsumer(t, cfg, rec, rebalanceOpts(), kafka.WithLogger(slog.New(logs)))
@@ -1599,5 +1604,57 @@ func TestConsumer_RevokeTimeoutLeavesBehindAHandlerThatIgnoresItsContext(t *test
 
 	assert.Equal(t, slog.LevelInfo, logged.Level)
 	assert.Equal(t, int64(1), attrs["left_behind"].Int64())
-	assert.Positive(t, logs.count("kafka revoke left behind handlers that ignore their context"))
+	assert.Positive(t, logs.count(leftBehindLog))
+}
+
+// A RevokeTimeout longer than three quarters of the rebalance timeout is
+// capped there, with a warning at Start: the revoke cancels a handler that
+// waits for its context at half the rebalance timeout, not after an hour.
+func TestConsumer_RevokeTimeoutIsCappedByTheRebalanceTimeout(t *testing.T) {
+	t.Parallel()
+
+	const rebalanceTimeout = 2 * time.Second // cap 1.5s, cancel at 1s
+
+	brokers := newCluster(t, testTopic)
+	produce(t, brokers, testTopic, "a")
+
+	entered := make(chan struct{})
+	cancelled := make(chan struct{})
+	rec := newRecorder()
+	rec.handle = func(ctx context.Context, _ *kafka.Message, call int) error {
+		if call == 1 {
+			close(entered)
+			<-ctx.Done() // a handler that only the cancel ends
+			close(cancelled)
+
+			return ctx.Err()
+		}
+
+		return nil
+	}
+
+	cfg := consumerConfig(brokers)
+	cfg.RevokeTimeout = time.Hour
+	opts := []kafka.Option{groupOpts(kgo.Balancers(kgo.RangeBalancer()), kgo.RebalanceTimeout(rebalanceTimeout))}
+	logs := &logRecorder{}
+
+	_, stopFirst := startConsumer(t, cfg, rec, append(opts, kafka.WithLogger(slog.New(logs)))...)
+	receive(t, entered)
+
+	_, stopSecond := startConsumer(t, cfg, rec, opts...)
+
+	receive(t, cancelled)
+	rec.waitSeen(t, "a")
+
+	logged, attrs, ok := logs.last(revokeDoneLog)
+	require.True(t, ok)
+
+	require.NoError(t, stopSecond())
+	require.NoError(t, stopFirst())
+
+	assert.Equal(t, 1, logs.count("kafka revoke timeout capped at three quarters of the rebalance timeout"))
+	assert.Equal(t, slog.LevelInfo, logged.Level)
+	assert.Equal(t, int64(1), attrs["cancelled"].Int64())
+	assert.GreaterOrEqual(t, attrs["duration"].Duration(), rebalanceTimeout/2)
+	assert.Less(t, attrs["duration"].Duration(), rebalanceTimeout*3/4+2*time.Second)
 }

@@ -11,8 +11,10 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/twmb/franz-go/pkg/kgo"
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/metric/noop"
+	semconv "go.opentelemetry.io/otel/semconv/v1.40.0"
 	tracenoop "go.opentelemetry.io/otel/trace/noop"
 )
 
@@ -278,12 +280,17 @@ func TestNewRevokeBudget(t *testing.T) {
 			want: revokeBudget{cancelAfter: 30 * time.Second, abandonAfter: 45 * time.Second},
 		},
 		{
-			name:          "shorter: left behind half of it later",
-			revokeTimeout: 2 * time.Second,
+			name:          "shorter: cancelled at two thirds, left behind at it",
+			revokeTimeout: 3 * time.Second,
 			want:          revokeBudget{cancelAfter: 2 * time.Second, abandonAfter: 3 * time.Second},
 		},
 		{
-			name:          "longer than half the rebalance timeout: capped",
+			name:          "the cap",
+			revokeTimeout: 45 * time.Second,
+			want:          revokeBudget{cancelAfter: 30 * time.Second, abandonAfter: 45 * time.Second},
+		},
+		{
+			name:          "longer than three quarters of the rebalance timeout: capped",
 			revokeTimeout: 50 * time.Second,
 			want:          revokeBudget{cancelAfter: 30 * time.Second, abandonAfter: 45 * time.Second},
 		},
@@ -372,13 +379,15 @@ type recordedHistogram struct {
 
 	mu     sync.Mutex
 	values []float64
+	attrs  []attribute.Set
 }
 
-func (h *recordedHistogram) Record(_ context.Context, v float64, _ ...metric.RecordOption) {
+func (h *recordedHistogram) Record(_ context.Context, v float64, opts ...metric.RecordOption) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
 	h.values = append(h.values, v)
+	h.attrs = append(h.attrs, metric.NewRecordConfig(opts).Attributes())
 }
 
 // levelRecorder is a slog.Handler that keeps the level of every message.
@@ -455,7 +464,7 @@ func TestConsumer_ObserveRevoke(t *testing.T) {
 
 			logs := &levelRecorder{levels: map[string][]slog.Level{}}
 			hist := &recordedHistogram{}
-			c := &Consumer{logger: slog.New(logs), revokeDuration: hist}
+			c := &Consumer{logger: slog.New(logs), revokeDuration: hist, revokeAttrs: revokeAttributes("billing")}
 
 			c.observeRevoke(t.Context(), tt.revoked, tt.stats, tt.took)
 
@@ -463,9 +472,19 @@ func TestConsumer_ObserveRevoke(t *testing.T) {
 
 			if tt.wantLevel == nil {
 				assert.Empty(t, hist.values)
-			} else {
-				assert.Equal(t, []float64{tt.took.Seconds()}, hist.values)
+
+				return
 			}
+
+			assert.Equal(t, []float64{tt.took.Seconds()}, hist.values)
+			require.Len(t, hist.attrs, 1)
+
+			system, _ := hist.attrs[0].Value(semconv.MessagingSystemKey)
+			group, _ := hist.attrs[0].Value(semconv.MessagingConsumerGroupNameKey)
+
+			assert.Equal(t, "kafka", system.AsString())
+			assert.Equal(t, "billing", group.AsString())
+			assert.Equal(t, 2, hist.attrs[0].Len())
 		})
 	}
 }
