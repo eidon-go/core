@@ -25,7 +25,15 @@ func TestConfig_Validate(t *testing.T) {
 			name: "disabled features",
 			cfg: redis.Config{
 				Addrs: []string{"a:6379"}, ReadTimeout: -1, WriteTimeout: -1, ConnMaxIdleTime: -1,
-				ConnMaxLifetime: -1, MaxRetries: -1,
+				ConnMaxLifetime: -1, MaxRetries: -1, ConnMaxLifetimeReapInterval: -1,
+				ConnMaxLifetimeJitter: -1,
+			},
+		},
+		{
+			name: "pool reaper",
+			cfg: redis.Config{
+				Addrs: []string{"a:6379"}, MinIdleConns: 1, ConnMaxLifetimeJitter: time.Minute,
+				ConnMaxLifetimeReapInterval: 10 * time.Second,
 			},
 		},
 		{name: "empty", cfg: redis.Config{}, want: []string{"Addrs is required"}},

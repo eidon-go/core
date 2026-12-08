@@ -129,7 +129,8 @@ func WithIPv6Prefix(bits int) Option {
 // in the service's error format. Default: 429 Too Many Requests with a
 // Retry-After header (whole seconds, rounded up) and a plain-text body; 503
 // Service Unavailable without Retry-After when a fail-closed rule could not
-// check its limit (Decision.Err set).
+// check its limit (Decision.Err set). The rejection is counted in
+// ratelimit.rejected before onLimited is called.
 func WithOnLimited(onLimited func(http.ResponseWriter, *http.Request, Decision)) Option {
 	return func(o *options) { o.onLimited = onLimited }
 }
@@ -163,8 +164,8 @@ func WithLogger(logger *slog.Logger) Option {
 	}
 }
 
-// WithMeterProvider sets the meter provider of the ratelimit.shadowed metric
-// (default the otel global at New time).
+// WithMeterProvider sets the meter provider of the ratelimit.shadowed and
+// ratelimit.rejected metrics (default the otel global at New time).
 func WithMeterProvider(provider metric.MeterProvider) Option {
 	return func(o *options) {
 		if provider != nil {

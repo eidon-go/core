@@ -252,6 +252,16 @@ type stopping struct {
 	end      func(error)
 }
 
+// logCtx is the ctx to log the shutdown phase with: the hooks' ctx, or ctx
+// (Run's) when there are no hooks.
+func (s *stopping) logCtx(ctx context.Context) context.Context {
+	if s.ctx != nil {
+		return s.ctx
+	}
+
+	return ctx
+}
+
 // beginStop marks the app as stopping and calls the shutdown hooks with
 // cause. delay is the shutdown delay that follows (zero when there is none).
 func (a *App) beginStop(ctx context.Context, cause error, delay time.Duration) *stopping {

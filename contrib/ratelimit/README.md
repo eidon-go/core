@@ -201,7 +201,18 @@ cluster, Sentinel), **Redis ≥ 5**. No I/O in the constructor; the script is lo
 | `Config` field | Default | |
 |---|---|---|
 | `Prefix` | **required** | starts every key; unique per service and environment (`"prod:billing"`) — two services with the same prefix on one Redis count one client address together. No trailing `:`, no `{` `}` |
-| `Timeout` | 100ms (`DefaultTimeout`); < 0: none | bounds one call to the store, so a Redis that hangs does not hold every request. A context deadline: go-redis honors it only with `ContextTimeoutEnabled` on the client — the redis module's `Client` turns it on; set it on a client of your own, or the client's `ReadTimeout` (3s by default) bounds the call instead |
+| `Timeout` | 100ms (`DefaultTimeout`); < 0: none | bounds one call to the store, so a Redis that hangs does not hold every request. A context deadline: go-redis honors it only with `ContextTimeoutEnabled` on the client — the redis module's `Client` turns it on; set it on a client of your own, or the client's `ReadTimeout` (3s by default) bounds the call instead. It includes getting a connection from the pool, a dial too (see below) |
+
+`Timeout` covers the whole call, including taking a connection from the pool — and, when the pool
+has no usable connection (it finds an expired one, or none is idle), dialing one: DNS, TCP,
+`HELLO`/`AUTH`. On Kubernetes the DNS lookup alone can take tens of milliseconds, so such a call can
+exceed 100ms and end in `ErrUnavailable` (fail-open lets the request through, fail-closed rejects
+it) while Redis itself is fast. The redis module's `Client` runs the pool reaper and spreads the
+expiries with a jitter by default, so expired connections are usually replaced in the background;
+a call may still find one before the reaper's next tick. Keep a warm floor with `MinIdleConns`
+(1 or more; a capacity decision, the default is 0) together with the jitter; or, for a single node
+behind a stable address (a Kubernetes Service), turn recycling off:
+`ConnMaxLifetime: -1, ConnMaxIdleTime: -1`.
 
 `Config.Validate` reports every problem at once (each wraps `rlredis.ErrInvalidConfig`).
 
@@ -221,9 +232,23 @@ Metrics (no subject in any attribute: unbounded cardinality, personal data):
 
 | Instrument | Attributes | |
 |---|---|---|
-| `ratelimit.decisions` (counter) | `ratelimit.rule`, `ratelimit.result` = `allowed` \| `limited` \| `error` | every `Allow`/`AllowN` |
+| `ratelimit.decisions` (counter) | `ratelimit.rule`, `ratelimit.result` = `allowed` \| `limited` \| `error` \| `canceled` | every `Allow`/`AllowN` |
 | `ratelimit.duration` (histogram, s) | `ratelimit.rule` | time of a store call (`Allow`, `AllowN`, `Peek`, `Reset`) |
 | `ratelimit.shadowed` (counter, middleware) | `ratelimit.rule` | requests a shadow rule let through |
+| `ratelimit.rejected` (counter, middleware) | `ratelimit.rule`, `ratelimit.reason` = `limited` \| `unavailable` | requests the middleware rejected |
+
+`ratelimit.result` (Redis limiter): `canceled` is a failed call whose caller's context had
+already ended (cancelled or past its deadline) before the store call, or was cancelled
+explicitly (`context.Canceled`) during it — a client that went away. Every other failure is
+`error`: the store did not answer, not within `Config.Timeout`, or not before the caller's own
+deadline expired during the call (a hanging store shows up exactly that way): alert on it. The
+returned error still wraps `context.DeadlineExceeded` in that last case; only the metric is
+narrower. The memory limiter records only `allowed` and `limited`.
+
+`ratelimit.rejected` is recorded before the `WithOnLimited` response (or the default 429/503):
+`limited` when the rule's limit is exhausted, `unavailable` when a fail-closed rule could not
+check it (`Decision.Err` set). Shadow rules and fail-open store errors never reject, so they are
+not counted there.
 
 ## Middleware
 
@@ -279,7 +304,7 @@ responses); `Rules` are live. `Exempt` is live but matched by the client address
 | `WithOnLimited(func(w, r, Decision))` | 429 + `Retry-After`; 503 on a fail-closed store error | the response to a rejected request |
 | `WithRateLimitHeaders(bool)` | `false` | `RateLimit-Policy` / `RateLimit` of the IETF draft on every counted response |
 | `WithLogger(*slog.Logger)` | `slog.Default()` | store errors, ignored rules, shadowed requests; throttled per rule and kind |
-| `WithMeterProvider(metric.MeterProvider)` | otel global at `New` | `ratelimit.shadowed` |
+| `WithMeterProvider(metric.MeterProvider)` | otel global at `New` | `ratelimit.shadowed`, `ratelimit.rejected` |
 | `WithTelemetry(Telemetry)` | — | the meter provider, e.g. from the `otel` module's `Provider` |
 
 `New` returns `ErrInvalidConfig` for a nil limiter or rules source, an IPv6 prefix outside

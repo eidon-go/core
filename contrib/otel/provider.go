@@ -93,7 +93,7 @@ func New(cfg Config, opts ...Option) (*Provider, error) {
 }
 
 func newProvider(cfg Config, o *options) (*Provider, error) {
-	if err := cfg.Validate(); err != nil {
+	if err := errors.Join(cfg.Validate(), o.validate()); err != nil {
 		return nil, err
 	}
 
@@ -402,6 +402,10 @@ func metricExporterOptions(cfg Config, o *options) []otlpmetrichttp.Option {
 
 	if len(cfg.Headers) > 0 {
 		opts = append(opts, otlpmetrichttp.WithHeaders(cfg.Headers))
+	}
+
+	if sel := o.histogramAggregation(); sel != nil {
+		opts = append(opts, otlpmetrichttp.WithAggregationSelector(sel))
 	}
 
 	return opts

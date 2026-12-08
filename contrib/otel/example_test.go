@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"time"
 
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 
@@ -72,6 +73,29 @@ func ExampleWithSpanProcessor() {
 
 	// Output:
 	// checkout
+}
+
+// Every histogram the OTLP exporter sends becomes a base-2 exponential
+// histogram with at most 40 buckets per sign — one native-histogram series per
+// label set on Mimir or Grafana Cloud instead of one series per bucket. A view
+// that sets an aggregation for one instrument still wins for that instrument.
+// It exports to a collector, so it has no output to check.
+func ExampleWithExponentialHistograms() { //nolint:testableexamples // exports to a collector
+	p, err := otel.New(
+		otel.Config{ServiceName: "orders", Endpoint: "http://otel-collector:4318", Metrics: true},
+		otel.WithExponentialHistograms(40),
+		otel.WithMeterProviderOptions(sdkmetric.WithView(sdkmetric.NewView(
+			sdkmetric.Instrument{Name: "orders.batch.size"},
+			sdkmetric.Stream{Aggregation: sdkmetric.AggregationExplicitBucketHistogram{
+				Boundaries: []float64{1, 10, 100},
+			}},
+		))),
+	)
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	p.SetGlobal()
 }
 
 func ExampleConfig_Validate() {

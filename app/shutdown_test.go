@@ -3,6 +3,8 @@ package app_test
 import (
 	"context"
 	"errors"
+	"log/slog"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -169,6 +171,172 @@ func TestShutdownDelay_EndsWhenRunnerFails(t *testing.T) {
 	close(fail)
 
 	require.ErrorIs(t, wait(t, done), errBoom)
+}
+
+type runKey struct{}
+
+// ctxRecord is a log record with the ctx values the drain tests look at.
+type ctxRecord struct {
+	msg   string
+	attrs map[string]slog.Value
+	hook  any // hookKey value: set by a shutdown hook
+	run   any // runKey value: set in Run's ctx
+}
+
+// ctxHandler is a slog.Handler that records every record with the values of
+// its ctx.
+type ctxHandler struct {
+	mu      sync.Mutex
+	records []ctxRecord
+}
+
+func (h *ctxHandler) Enabled(context.Context, slog.Level) bool { return true }
+
+func (h *ctxHandler) Handle(ctx context.Context, r slog.Record) error {
+	rec := ctxRecord{
+		msg:   r.Message,
+		attrs: map[string]slog.Value{},
+		hook:  ctx.Value(hookKey{}),
+		run:   ctx.Value(runKey{}),
+	}
+
+	r.Attrs(func(a slog.Attr) bool {
+		rec.attrs[a.Key] = a.Value
+
+		return true
+	})
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	h.records = append(h.records, rec)
+
+	return nil
+}
+
+func (h *ctxHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
+
+func (h *ctxHandler) WithGroup(string) slog.Handler { return h }
+
+func (h *ctxHandler) list() []ctxRecord {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	return append([]ctxRecord(nil), h.records...)
+}
+
+func (h *ctxHandler) find(msg string) (ctxRecord, bool) {
+	for _, rec := range h.list() {
+		if rec.msg == msg {
+			return rec, true
+		}
+	}
+
+	return ctxRecord{}, false
+}
+
+func (h *ctxHandler) messages() []string {
+	records := h.list()
+	msgs := make([]string, 0, len(records))
+
+	for _, rec := range records {
+		msgs = append(msgs, rec.msg)
+	}
+
+	return msgs
+}
+
+const (
+	msgDraining  = "app draining before shutdown"
+	msgDrainDone = "app drain done, stopping components"
+)
+
+// The shutdown delay is logged at its start and, when it runs to its end, at
+// its end, with the ctx of the shutdown phase: the hooks' ctx if there are
+// hooks, Run's ctx otherwise.
+func TestShutdownDelay_DrainLogs(t *testing.T) {
+	t.Parallel()
+
+	const short = 50 * time.Millisecond
+
+	tests := []struct {
+		name     string
+		delay    time.Duration
+		hook     bool // a shutdown hook puts hookKey into the phase ctx
+		fail     bool // a runner fails during the delay
+		wantHook any
+	}{
+		{name: "delay ends", delay: short, hook: false, fail: false, wantHook: nil},
+		{name: "delay ends with hook", delay: short, hook: true, fail: false, wantHook: "phase"},
+		{name: "runner fails during delay", delay: time.Hour, hook: false, fail: true, wantHook: nil},
+		{name: "runner fails during delay with hook", delay: time.Hour, hook: true, fail: true, wantHook: "phase"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			handler := &ctxHandler{}
+			opts := []app.Option{
+				app.WithLogger(slog.New(handler)),
+				app.WithShutdownDelay(tt.delay),
+			}
+
+			if tt.hook {
+				opts = append(
+					opts,
+					app.WithShutdownHook(func(ctx context.Context, _ error) (context.Context, func(error)) {
+						return context.WithValue(ctx, hookKey{}, "phase"), nil
+					}),
+				)
+			}
+
+			errBoom := errors.New("boom")
+			fail := make(chan struct{})
+			a := newApp(opts...)
+			a.Add(&failOnSignal{fail: fail, err: errBoom})
+
+			ctx, cancel := context.WithCancel(context.WithValue(t.Context(), runKey{}, "run"))
+			done := runAsync(ctx, a)
+
+			eventually(t, func() bool { return a.Healthcheck(t.Context()) == nil })
+			cancel()
+
+			if tt.fail {
+				eventually(t, func() bool {
+					_, ok := handler.find(msgDraining)
+
+					return ok
+				})
+				close(fail)
+				require.ErrorIs(t, wait(t, done), errBoom)
+			} else {
+				require.NoError(t, wait(t, done))
+			}
+
+			draining, ok := handler.find(msgDraining)
+			require.True(t, ok, "the start of the delay is logged")
+			assert.Equal(t, tt.delay, draining.attrs["delay"].Duration())
+			assert.Equal(t, tt.wantHook, draining.hook)
+			assert.Equal(t, "run", draining.run, "the phase ctx carries Run's values")
+
+			drainDone, ok := handler.find(msgDrainDone)
+			if tt.fail {
+				assert.False(t, ok, "the end of the delay is not logged when a runner ends it")
+
+				return
+			}
+
+			require.True(t, ok, "the end of the delay is logged")
+			assert.GreaterOrEqual(t, drainDone.attrs["drained"].Duration(), tt.delay)
+			assert.Equal(t, tt.wantHook, drainDone.hook)
+			assert.Equal(t, "run", drainDone.run)
+
+			msgs := handler.messages()
+			assert.Less(t, slices.Index(msgs, msgDraining), slices.Index(msgs, msgDrainDone))
+			assert.Less(t, slices.Index(msgs, msgDrainDone), slices.Index(msgs, "app stopped"))
+		})
+	}
 }
 
 type failOnSignal struct {
