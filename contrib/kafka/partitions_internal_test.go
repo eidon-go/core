@@ -10,6 +10,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/twmb/franz-go/pkg/kgo"
+	"go.opentelemetry.io/otel/metric/noop"
+	tracenoop "go.opentelemetry.io/otel/trace/noop"
 )
 
 const testEpoch = 3
@@ -27,15 +29,19 @@ func testOffset(offset int64) kgo.EpochOffset {
 func testRun(t *testing.T) *run {
 	t.Helper()
 
-	client, err := kgo.NewClient(kgo.SeedBrokers("127.0.0.1:1"))
-	require.NoError(t, err)
-	t.Cleanup(client.Close)
-
-	c := &Consumer{
+	return testRunOf(t, &Consumer{
 		logger:      slog.New(slog.DiscardHandler),
 		maxPoll:     DefaultMaxPollRecords,
 		concurrency: 1,
-	}
+	})
+}
+
+func testRunOf(t *testing.T, c *Consumer) *run {
+	t.Helper()
+
+	client, err := kgo.NewClient(kgo.SeedBrokers("127.0.0.1:1"))
+	require.NoError(t, err)
+	t.Cleanup(client.Close)
 
 	stop, cancel := context.WithCancel(t.Context())
 	t.Cleanup(cancel)
@@ -52,9 +58,26 @@ func testPartition(r *run) *partition {
 		tp:       topicPartition{topic: "orders", partition: 0},
 		stop:     r.stop,
 		work:     r.work,
+		lease:    lease{slots: r.slots},
 		pauseAt:  r.c.maxPoll,
 		resumeAt: r.c.maxPoll,
 		wake:     make(chan struct{}, 1),
+	}
+}
+
+// wait waits for ch, failing the test after a while.
+func wait[T any](t *testing.T, ch <-chan T) T {
+	t.Helper()
+
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(10 * time.Second):
+		require.FailNow(t, "nothing received")
+
+		var zero T
+
+		return zero
 	}
 }
 
@@ -81,14 +104,13 @@ func TestPartition_FirstUnhandled(t *testing.T) {
 			ok:   true,
 		},
 		{
-			name: "after the last mark",
+			name: "after the last mark, which the marks commit",
 			do: func(r *run, p *partition) {
 				p.push(r.client, []*kgo.Record{testRecord(5), testRecord(6), testRecord(7)})
 				p.mark(r.client, testRecord(5))
 				p.mark(r.client, testRecord(6))
 			},
 			want: testOffset(7),
-			ok:   true,
 		},
 		{
 			name: "the record a pause rewinds to",
@@ -129,8 +151,44 @@ func TestPartition_FirstUnhandled(t *testing.T) {
 	}
 }
 
+// A skipped record (the Rejected outcome) is marked: the first unhandled
+// offset moves past it, and the marks commit it.
+func TestRun_SkippedRecordMovesTheFirstUnhandledOffset(t *testing.T) {
+	t.Parallel()
+
+	fail := HandlerFunc(func(context.Context, *Message) error { return errors.New("invalid") })
+	skip := func(context.Context, *Message, error) ErrorAction { return ErrorActionSkip }
+
+	c, err := NewConsumer(
+		ConsumerConfig{
+			Config: Config{Brokers: []string{"127.0.0.1:1"}},
+			Group:  "billing", Topics: []string{"orders"}, Offset: OffsetNewest,
+		},
+		fail, skip,
+		WithLogger(slog.New(slog.DiscardHandler)),
+		WithTracerProvider(tracenoop.NewTracerProvider()), WithMeterProvider(noop.NewMeterProvider()),
+	)
+	require.NoError(t, err)
+
+	r := testRunOf(t, c)
+	p := testPartition(r)
+	p.push(r.client, []*kgo.Record{testRecord(5), testRecord(6)})
+
+	require.True(t, r.handleRecord(p, testRecord(5)), "a skipped record is marked")
+
+	p.mu.Lock()
+	unhandled := p.unhandled
+	p.mu.Unlock()
+
+	assert.Equal(t, testOffset(6), unhandled)
+
+	_, ok := p.firstUnhandled()
+	assert.False(t, ok, "the marks commit it")
+}
+
 // A revoke returns the first unhandled offsets of the stopped partitions
-// that fetched records, and none once the run is stopping.
+// that fetched records, none when the run was stopping before it began, and
+// them all the same when the stop comes while it waits for the workers.
 func TestRun_RevokeReturnsTheFirstUnhandledOffsets(t *testing.T) {
 	t.Parallel()
 
@@ -170,5 +228,32 @@ func TestRun_RevokeReturnsTheFirstUnhandledOffsets(t *testing.T) {
 		r.cancel()
 
 		assert.Nil(t, r.revoke(t.Context(), revoked, time.Minute))
+	})
+
+	t.Run("stopped while the revoke waits", func(t *testing.T) {
+		t.Parallel()
+
+		r := testRun(t)
+
+		// A worker the test ends by hand: its handler is still running.
+		p := testPartition(r)
+		p.stop, p.stopFn = context.WithCancel(r.stop)
+		p.work, p.cancelWork = context.WithCancel(r.work)
+		p.done = make(chan struct{})
+		p.fetched, p.unhandled = true, testOffset(10)
+
+		r.mu.Lock()
+		r.parts[p.tp] = p
+		r.mu.Unlock()
+
+		got := make(chan map[string]map[int32]kgo.EpochOffset, 1)
+
+		go func() { got <- r.revoke(t.Context(), revoked, time.Minute) }()
+
+		wait(t, p.stop.Done()) // the revoke stopped the worker and waits for it
+		r.cancel()
+		close(p.done)
+
+		assert.Equal(t, map[string]map[int32]kgo.EpochOffset{"orders": {0: testOffset(10)}}, wait(t, got))
 	})
 }

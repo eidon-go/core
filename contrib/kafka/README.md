@@ -164,9 +164,12 @@ partition the group has no commit for yet (a new group, topic or partition, or o
 by `offsets.retention.minutes`): the revoke then commits the first offset the member fetched and
 did not handle — a message paused, waiting or in flight — so that the next owner starts there and
 not at `Offset` (with `OffsetNewest`, after those messages). A partition with a commit keeps it:
-the next owner reads the messages again from there, and no commit is moved backwards. Partitions
-lost to a fatal group error (the member was kicked out) stop the same way, without any commit,
-and a stop commits only the handled messages (see above).
+the next owner reads the messages again from there, and no commit is moved backwards. With
+`OffsetNewest` the next owner still skips the records the member never polled (still in
+franz-go's buffer) and every record of a partition the member polled nothing from. Partitions
+lost to a fatal group error (the member was kicked out) stop the same way, without any commit.
+A stop that began before the revoke commits only the handled messages (see above); a stop that
+comes while the revoke waits for its messages in flight does not change the revoke's commit.
 
 **Errors.** When the handler returns an error, the `ErrorHandler` passed to `NewConsumer` chooses
 an `ErrorAction`. There is no default: choose the strategy for production deliberately. With

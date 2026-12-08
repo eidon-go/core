@@ -163,7 +163,7 @@ func (r *run) startPartition(key topicPartition) *partition {
 	stop, stopFn := context.WithCancel(r.stop)
 	work, cancelWork := context.WithCancel(r.work)
 
-	p := &partition{ //nolint:exhaustruct_v5 // mu, queue, queued, throttled, fenced, unhandled and fetched start empty
+	p := &partition{ //nolint:exhaustruct_v5 // mu, queue, queued, throttled, fenced and the unhandled offset start empty
 		tp:         key,
 		stop:       stop,
 		stopFn:     stopFn,
@@ -264,7 +264,7 @@ func (r *run) pause(p *partition, rec *kgo.Record, cause error) {
 
 	rewind := kgo.EpochOffset{Epoch: rec.LeaderEpoch, Offset: rec.Offset}
 	r.rewinds[p.tp] = rewind
-	p.unhandled = rewind
+	p.unhandled, p.fromMark = rewind, false
 	r.client.PauseFetchPartitions(p.tp.kgo())
 	r.c.addPaused(p.tp)
 
@@ -291,13 +291,18 @@ func (r *run) pause(p *partition, rec *kgo.Record, cause error) {
 // done (a worker may still pause one): the next owner starts from the
 // committed offset.
 // It returns the first unhandled offset of every stopped partition that
-// fetched records (see partition.unhandled), and none once the run is
-// stopping: a stop commits only the handled messages.
+// fetched records and whose marks do not cover it already (see
+// partition.firstUnhandled), and none when the run was stopping before the
+// revoke began: a stop commits only the handled messages. A stop that comes
+// while the revoke waits for the workers does not change that: the
+// partitions go to another member all the same.
 func (r *run) revoke(
 	ctx context.Context,
 	revoked map[string][]int32,
 	rebalanceTimeout time.Duration,
 ) map[string]map[int32]kgo.EpochOffset {
+	runStopping := r.stop.Err() != nil
+
 	r.mu.Lock()
 
 	var stopping []*partition
@@ -327,7 +332,7 @@ func (r *run) revoke(
 
 	r.mu.Unlock()
 
-	if r.stop.Err() != nil {
+	if runStopping {
 		return nil
 	}
 
@@ -478,6 +483,9 @@ type partition struct {
 	// group has no commit for (see Consumer.onRevoked).
 	unhandled kgo.EpochOffset
 	fetched   bool
+	// fromMark is set while unhandled follows the last mark: the marks
+	// commit it already.
+	fromMark bool
 }
 
 // mark marks rec for commit unless the worker is fenced; it reports whether
@@ -493,17 +501,19 @@ func (p *partition) mark(client *kgo.Client, rec *kgo.Record) bool {
 	client.MarkCommitRecords(rec)
 
 	p.unhandled = kgo.EpochOffset{Epoch: rec.LeaderEpoch, Offset: rec.Offset + 1}
+	p.fromMark = true
 
 	return true
 }
 
 // firstUnhandled returns the first offset fetched and not marked (see
-// unhandled); false when nothing was fetched.
+// unhandled); false when nothing was fetched or when it follows the last
+// mark, which the marks commit already.
 func (p *partition) firstUnhandled() (kgo.EpochOffset, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	return p.unhandled, p.fetched
+	return p.unhandled, p.fetched && !p.fromMark
 }
 
 func (p *partition) fence() {

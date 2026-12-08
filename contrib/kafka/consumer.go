@@ -235,48 +235,75 @@ func (c *Consumer) Resume() {
 // offset committed (see markUnhandled), so that its next owner reads the
 // records this member fetched and did not finish.
 func (c *Consumer) onRevoked(ctx context.Context, client *kgo.Client, revoked map[string][]int32) {
-	unhandled := c.stopPartitions(ctx, client, revoked)
-	c.markUnhandled(ctx, client, unhandled)
+	unhandled := markUnhandled(client, c.stopPartitions(ctx, client, revoked))
 
 	if err := client.CommitMarkedOffsets(ctx); err != nil {
-		c.logger.WarnContext(ctx, "kafka commit on revoke failed", slog.Any("error", err))
+		attrs := []any{slog.Any("error", err)}
+		if len(unhandled) > 0 {
+			// Their next owner starts at ConsumerConfig.Offset.
+			attrs = append(attrs, slog.Any("no_commit_start_at_offset", partitionsOf(unhandled)))
+		}
+
+		c.logger.WarnContext(ctx, "kafka commit on revoke failed", attrs...)
+	} else {
+		for topic, partitions := range unhandled {
+			for partition, offset := range partitions {
+				c.logger.InfoContext(ctx,
+					"kafka revoke committed the first unhandled offset of a partition with no commit",
+					slog.String("topic", topic), slog.Int("partition", int(partition)),
+					slog.Int64("offset", offset.Offset))
+			}
+		}
 	}
 
 	c.resumePaused(client, revoked)
 }
 
 // markUnhandled marks for commit the first unhandled offsets of the revoked
-// partitions the group has no commit for. Without a commit the next owner
-// would start at ConsumerConfig.Offset, and OffsetNewest skips the records
-// this member fetched and did not handle. A partition with a commit keeps
-// it: its next owner reads those records again from there, and a mark never
-// moves backwards anyway (franz-go ignores a mark below the current one).
-func (c *Consumer) markUnhandled(
-	ctx context.Context,
+// partitions the group has no commit for, and returns them. Without a commit
+// the next owner would start at ConsumerConfig.Offset, and OffsetNewest
+// skips the records this member fetched and did not handle. A partition with
+// a commit keeps it: its next owner reads those records again from there,
+// and a mark never moves backwards anyway (franz-go ignores a mark below the
+// current one).
+func markUnhandled(
 	client *kgo.Client,
 	unhandled map[string]map[int32]kgo.EpochOffset,
-) {
+) map[string]map[int32]kgo.EpochOffset {
 	if len(unhandled) == 0 {
-		return
+		return nil
 	}
 
 	committed := client.CommittedOffsets()
 
 	for topic, partitions := range unhandled {
-		for partition, offset := range partitions {
+		for partition := range partitions {
 			if _, ok := committed[topic][partition]; ok {
 				delete(partitions, partition)
-
-				continue
 			}
+		}
 
-			c.logger.InfoContext(ctx, "kafka revoke commits the first unhandled offset of a partition with no commit",
-				slog.String("topic", topic), slog.Int("partition", int(partition)),
-				slog.Int64("offset", offset.Offset))
+		if len(partitions) == 0 {
+			delete(unhandled, topic)
 		}
 	}
 
 	client.MarkCommitOffsets(unhandled)
+
+	return unhandled
+}
+
+// partitionsOf returns the partitions of offsets.
+func partitionsOf(offsets map[string]map[int32]kgo.EpochOffset) map[string][]int32 {
+	out := make(map[string][]int32, len(offsets))
+
+	for topic, partitions := range offsets {
+		for partition := range partitions {
+			out[topic] = append(out[topic], partition)
+		}
+	}
+
+	return out
 }
 
 // onLost handles partitions lost to a fatal group error (the member was

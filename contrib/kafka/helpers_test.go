@@ -171,13 +171,13 @@ func produce(t *testing.T, brokers []string, topic string, values ...string) { /
 	}
 }
 
-// produceUntil publishes prefix0, prefix1, … to testTopic, one every 50ms,
-// until done is closed: with OffsetNewest a record published before the
-// consumer has its start offset is not read.
-func produceUntil(t *testing.T, brokers []string, prefix string, done <-chan struct{}) {
+// produceUntil publishes prefix0, prefix1, … to one partition of testTopic,
+// one every 50ms, until done is closed: with OffsetNewest a record published
+// before the consumer has its start offset is not read.
+func produceUntil(t *testing.T, brokers []string, partition int32, prefix string, done <-chan struct{}) {
 	t.Helper()
 
-	client, err := kgo.NewClient(kgo.SeedBrokers(brokers...))
+	client, err := kgo.NewClient(kgo.SeedBrokers(brokers...), kgo.RecordPartitioner(kgo.ManualPartitioner()))
 	require.NoError(t, err)
 
 	defer client.Close()
@@ -188,7 +188,7 @@ func produceUntil(t *testing.T, brokers []string, prefix string, done <-chan str
 	defer tick.Stop()
 
 	for i := 0; ; i++ {
-		rec := &kgo.Record{Topic: testTopic, Value: fmt.Appendf(nil, "%s%d", prefix, i)}
+		rec := &kgo.Record{Topic: testTopic, Partition: partition, Value: fmt.Appendf(nil, "%s%d", prefix, i)}
 		require.NoError(t, client.ProduceSync(t.Context(), rec).FirstErr())
 
 		select {
