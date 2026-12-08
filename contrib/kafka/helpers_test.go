@@ -2,6 +2,7 @@ package kafka_test
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"strings"
 	"sync"
@@ -167,6 +168,36 @@ func produce(t *testing.T, brokers []string, topic string, values ...string) { /
 			t,
 			client.ProduceSync(t.Context(), &kgo.Record{Topic: topic, Value: []byte(v)}).FirstErr(),
 		)
+	}
+}
+
+// produceUntil publishes prefix0, prefix1, … to one partition of testTopic,
+// one every 50ms, until done is closed: with OffsetNewest a record published
+// before the consumer has its start offset is not read.
+func produceUntil(t *testing.T, brokers []string, partition int32, prefix string, done <-chan struct{}) {
+	t.Helper()
+
+	client, err := kgo.NewClient(kgo.SeedBrokers(brokers...), kgo.RecordPartitioner(kgo.ManualPartitioner()))
+	require.NoError(t, err)
+
+	defer client.Close()
+
+	timeout := time.After(waitFor)
+	tick := time.NewTicker(50 * time.Millisecond)
+
+	defer tick.Stop()
+
+	for i := 0; ; i++ {
+		rec := &kgo.Record{Topic: testTopic, Partition: partition, Value: fmt.Appendf(nil, "%s%d", prefix, i)}
+		require.NoError(t, client.ProduceSync(t.Context(), rec).FirstErr())
+
+		select {
+		case <-done:
+			return
+		case <-timeout:
+			require.FailNow(t, "nothing consumed", "prefix %s", prefix)
+		case <-tick.C:
+		}
 	}
 }
 
