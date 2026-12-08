@@ -5,13 +5,19 @@ import (
 	"log/slog"
 	"maps"
 	"math/rand/v2"
+	"slices"
 	"sync"
 	"time"
 )
 
-// watchJitter is the largest fraction a reconnect delay is randomly reduced
-// by, so many instances do not reconnect in lockstep.
-const watchJitter = 0.3
+const (
+	// watchJitter is the largest fraction a reconnect delay is randomly
+	// reduced by, so many instances do not reconnect in lockstep.
+	watchJitter = 0.3
+
+	// maxLoggedPaths caps the changed paths listed in one update log line.
+	maxLoggedPaths = 20
+)
 
 type watcherConfig struct {
 	kv      KV
@@ -104,7 +110,7 @@ func (w *watcher) watchKey(ctx context.Context, key string) {
 	failures := 0
 
 	for {
-		if w.backoff.resets(w.stream(ctx, key)) {
+		if w.backoff.resets(w.stream(ctx, key, failures)) {
 			failures = 0
 		}
 
@@ -134,7 +140,9 @@ func (w *watcher) watchKey(ctx context.Context, key string) {
 // a reconnect. stream reports whether a change arrived after that first
 // event and how long the watch was open after it (zero if it never reported
 // its state): the wait for the initial state does not count as healthy.
-func (w *watcher) stream(ctx context.Context, key string) (bool, time.Duration) {
+// failures is the number of failed streams before this one (0 on the first
+// watch or after a healthy one); it only decides how the start is logged.
+func (w *watcher) stream(ctx context.Context, key string, failures int) (bool, time.Duration) {
 	// The watch lives only as long as this stream: returning cancels it.
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -148,6 +156,13 @@ func (w *watcher) stream(ctx context.Context, key string) (bool, time.Duration) 
 
 	if !w.initial(ctx, key, ch) {
 		return false, 0
+	}
+
+	if failures > 0 {
+		w.logger.InfoContext(ctx, "config: watch resumed",
+			slog.String("key", key), slog.Int("attempts", failures))
+	} else {
+		w.logger.DebugContext(ctx, "config: watching key", slog.String("key", key))
 	}
 
 	opened := time.Now()
@@ -174,7 +189,7 @@ func (w *watcher) stream(ctx context.Context, key string) (bool, time.Duration) 
 			return changed, time.Since(opened)
 		}
 
-		if w.handle(ctx, key, ev) {
+		if w.handle(ctx, key, ev, true) {
 			changed = true
 		}
 	}
@@ -222,17 +237,26 @@ func (w *watcher) initial(ctx context.Context, key string, ch <-chan KVEvent) bo
 			return false
 		}
 
-		w.handle(ctx, key, ev)
+		// The initial state is not an update: it is the (re)start of the
+		// watch, which stream logs.
+		w.handle(ctx, key, ev, false)
 
 		return true
 	}
 }
 
-// handle applies one event and reports whether it changed the state.
-func (w *watcher) handle(ctx context.Context, key string, ev KVEvent) bool {
+// handle applies one event and reports whether it changed the state. With
+// report set, an applied event is logged at Info: a put with the dotted paths
+// it changed (never the values — a document may hold secrets), a delete with
+// the key only.
+func (w *watcher) handle(ctx context.Context, key string, ev KVEvent, report bool) bool {
 	switch ev.Type {
 	case KVEventDelete:
 		w.apply(key, map[string]any{})
+
+		if report {
+			w.logger.InfoContext(ctx, "config: watched key deleted", slog.String("key", key))
+		}
 
 		return true
 	case KVEventPut:
@@ -244,7 +268,23 @@ func (w *watcher) handle(ctx context.Context, key string, ev KVEvent) bool {
 			return false
 		}
 
-		w.apply(key, parsed)
+		prev := w.apply(key, parsed)
+
+		if report {
+			paths, total := changedPaths(prev, parsed, maxLoggedPaths)
+
+			attrs := []slog.Attr{
+				slog.String("key", key),
+				slog.String("event", "put"),
+				slog.Int("bytes", len(ev.Value)),
+				slog.Any("changed", paths),
+			}
+			if total > len(paths) {
+				attrs = append(attrs, slog.Int("changed_total", total))
+			}
+
+			w.logger.LogAttrs(ctx, slog.LevelInfo, "config: watched key updated", attrs...)
+		}
 
 		return true
 	default:
@@ -252,14 +292,38 @@ func (w *watcher) handle(ctx context.Context, key string, ev KVEvent) bool {
 	}
 }
 
-// apply stores the document of key and publishes. Publishing under the lock
-// keeps snapshots in order: a stale one never overwrites a newer one.
-func (w *watcher) apply(key string, parsed map[string]any) {
+// changedPaths returns the sorted dotted paths whose value differs between
+// the flat documents old and cur (added, removed or modified), at most limit
+// of them, and the number of all changed paths. The slice is never nil, so an
+// identical document logs as an empty list.
+func changedPaths(old, cur map[string]any, limit int) ([]string, int) {
+	paths := changedKeys(old, cur)
+	slices.Sort(paths)
+
+	total := len(paths)
+	if total > limit {
+		paths = paths[:limit]
+	}
+
+	if paths == nil {
+		paths = []string{}
+	}
+
+	return paths, total
+}
+
+// apply stores the document of key, publishes and returns the previous
+// document of key. Publishing under the lock keeps snapshots in order: a
+// stale one never overwrites a newer one.
+func (w *watcher) apply(key string, parsed map[string]any) map[string]any {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
+	prev := w.state[key]
 	w.state[key] = parsed
 	w.publishLocked()
+
+	return prev
 }
 
 func (w *watcher) publishLocked() {

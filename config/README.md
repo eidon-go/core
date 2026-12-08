@@ -167,6 +167,15 @@ a.Add(cfg) // the watcher runs in cfg.Run
 - Every KV read, and the wait for a watch's initial state, is bounded by `WithKVTimeout`
   (default 5s). `New` reads every key once: if the backend cannot answer in time, `New` fails.
   Watch errors are logged through `WithLogger`.
+- Applied changes are logged at Info through `WithLogger`, so you can confirm that a running
+  service picked up an edit: `config: watched key updated` with `key`, `event=put`, `bytes` and
+  `changed` — the sorted dotted paths that were added, removed or modified (at most 20, plus
+  `changed_total` when there are more). Only paths are logged, never values: a document may
+  hold secrets. A re-save of an identical document logs `changed=[]`. A deleted key logs
+  `config: watched key deleted`. The initial state of a watch is not logged as an update. A
+  watch that is back after a reconnect logs `config: watch resumed` (Info, with `attempts`),
+  pairing with `config: watch ended, reconnecting`; the first watch of a key logs
+  `config: watching key` at Debug.
 - An environment variable overriding a key pins it: hot reload does not change it.
 - `WithOptionalWatchedKeys` adds watched keys that may not exist yet: `New` treats a missing one
   as an empty document (as the watch treats a deleted key) instead of failing with

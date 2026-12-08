@@ -221,7 +221,8 @@ func WithEnvBootstrap() Option {
 	return func(o *options) { o.envBootstrap = true }
 }
 
-// WithLogger sets the logger for watch errors and reconnects. nil means
+// WithLogger sets the logger for watch errors and reconnects, applied watch
+// updates (changed paths only, never values) and resumed watches. nil means
 // slog.Default().
 func WithLogger(logger *slog.Logger) Option {
 	return func(o *options) {
