@@ -77,7 +77,7 @@ runs without a collector. `Validate` reports every invalid field at once; each e
 | `WithLogProcessor(sdklog.Processor)` | none | Another log destination; turns logs on |
 | `WithTracerProviderOptions(...sdktrace.TracerProviderOption)` | none | Sampler, span limits, ID generator |
 | `WithMeterProviderOptions(...sdkmetric.Option)` | none | Views (histogram buckets, dropped attributes), exemplar filter, cardinality limit |
-| `WithExponentialHistograms(maxSize int32)` | off (explicit buckets) | The OTLP exporter sends every histogram as a base-2 exponential histogram with at most `maxSize` buckets per sign (`0` = SDK default 160); see [Metrics cost](#metrics-cost) |
+| `WithExponentialHistograms(maxSize int32)` | off (explicit buckets) | The OTLP metric exporter built from `Config` sends every histogram as a base-2 exponential histogram with at most `maxSize` buckets per sign (`0` = SDK default 160); no effect without `Config.Metrics` (readers from `WithMetricReader` keep their own aggregation); see [Metrics cost](#metrics-cost) |
 | `WithLoggerProviderOptions(...sdklog.LoggerProviderOption)` | none | Attribute limits and the like |
 
 The `With*ProviderOptions` apply after the module's own, so they can override them —
@@ -105,7 +105,8 @@ duration labelled by method and status code easily reaches thousands of series p
 Cloud ingest them as Prometheus native histograms: **one series per label set**, billed by populated
 buckets, with no bucket layout to choose per instrument (the SDK picks the scale that fits the
 observed range into `maxSize` buckets). Enable it when the backend accepts OTLP exponential
-histograms — Mimir / Grafana Cloud, Prometheus 2.40+ with native histograms on, most OTLP vendors.
+histograms — Mimir / Grafana Cloud, Prometheus with native histograms and
+[OTLP ingestion](https://prometheus.io/docs/guides/opentelemetry/) enabled, most OTLP vendors.
 Leave it off for backends that do not (older Prometheus remote-write paths, some vendors).
 
 ```go

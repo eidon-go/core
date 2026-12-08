@@ -159,13 +159,14 @@ func WithMeterProviderOptions(opts ...sdkmetric.Option) Option {
 	return func(o *options) { o.metricOptions = append(o.metricOptions, opts...) }
 }
 
-// WithExponentialHistograms exports every histogram that the OTLP exporter
-// (Config.Metrics) sends as a base-2 exponential histogram with at most
-// maxSize buckets per sign; 0 means the SDK default, 160. The scale starts at
-// the SDK maximum, 20, and the SDK lowers it as needed to fit maxSize. A
-// negative maxSize makes New fail with ErrInvalidConfig. Default:
-// explicit-bucket histograms, since some backends do not accept exponential
-// ones.
+// WithExponentialHistograms exports every histogram that the OTLP metric
+// exporter built from Config sends as a base-2 exponential histogram with at
+// most maxSize buckets per sign; 0 means the SDK default, 160. It has no
+// effect without Config.Metrics: readers passed with WithMetricReader keep
+// their own aggregation. The scale starts at the SDK maximum, 20, and the SDK
+// lowers it as needed to fit maxSize. A negative maxSize makes New fail with
+// ErrInvalidConfig. Default: explicit-bucket histograms, since some backends
+// do not accept exponential ones.
 //
 // It applies to histograms of the application and of instrumentation
 // libraries alike. It sets the exporter's default histogram aggregation, the
