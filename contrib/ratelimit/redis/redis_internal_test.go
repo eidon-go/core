@@ -3,7 +3,9 @@ package redis
 import (
 	"context"
 	"errors"
+	"net"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -216,4 +218,136 @@ func TestMetrics(t *testing.T) {
 	}
 
 	assert.Equal(t, map[string]int64{"allowed": 1, "limited": 1, "error": 1}, decisions)
+}
+
+func TestMetricsTellCancellationsFromStoreErrors(t *testing.T) {
+	t.Parallel()
+
+	srv := miniredis.RunT(t)
+	closed := srv.Addr()
+	srv.Close()
+
+	tests := []struct {
+		name    string
+		addr    string
+		timeout time.Duration
+		ctx     func(context.Context) (context.Context, context.CancelFunc)
+		want    string
+	}{
+		{
+			name: "store down", addr: closed, timeout: time.Hour,
+			ctx: live, want: "error",
+		},
+		{
+			name: "own timeout", addr: hangingStore(t), timeout: 20 * time.Millisecond,
+			ctx: live, want: "error",
+		},
+		{
+			name: "caller cancelled", addr: miniredis.RunT(t).Addr(), timeout: time.Hour,
+			ctx: cancelled, want: "canceled",
+		},
+		{
+			name: "caller deadline", addr: hangingStore(t), timeout: time.Hour,
+			ctx: func(ctx context.Context) (context.Context, context.CancelFunc) {
+				return context.WithTimeout(ctx, 20*time.Millisecond)
+			},
+			want: "canceled",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			reader := sdkmetric.NewManualReader()
+
+			client := goredis.NewClient(&goredis.Options{Addr: tt.addr, MaxRetries: -1, ContextTimeoutEnabled: true})
+
+			t.Cleanup(func() { _ = client.Close() })
+
+			limiter, err := New(client, Config{Prefix: "test", Timeout: tt.timeout},
+				WithMeterProvider(sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))))
+			require.NoError(t, err)
+
+			ctx, cancel := tt.ctx(t.Context())
+			defer cancel()
+
+			_, err = limiter.Allow(ctx, "login", "a@example.com", ratelimit.PerHour(1))
+			require.ErrorIs(t, err, ratelimit.ErrUnavailable)
+
+			var data metricdata.ResourceMetrics
+			require.NoError(t, reader.Collect(t.Context(), &data))
+
+			results := map[string]int64{}
+
+			for _, scope := range data.ScopeMetrics {
+				for _, m := range scope.Metrics {
+					if sum, ok := m.Data.(metricdata.Sum[int64]); ok {
+						for _, point := range sum.DataPoints {
+							result, _ := point.Attributes.Value(attribute.Key("ratelimit.result"))
+							results[result.AsString()] += point.Value
+						}
+					}
+				}
+			}
+
+			assert.Equal(t, map[string]int64{tt.want: 1}, results)
+		})
+	}
+}
+
+func live(ctx context.Context) (context.Context, context.CancelFunc) {
+	return ctx, func() {}
+}
+
+func cancelled(ctx context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(ctx)
+	cancel()
+
+	return ctx, cancel
+}
+
+// hangingStore returns the address of a server that accepts connections and
+// never answers.
+func hangingStore(t *testing.T) string {
+	t.Helper()
+
+	lis, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+
+	var (
+		mu    sync.Mutex
+		conns []net.Conn
+	)
+
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+
+		for {
+			conn, err := lis.Accept()
+			if err != nil {
+				return
+			}
+
+			mu.Lock()
+
+			conns = append(conns, conn) // held open, never answered
+
+			mu.Unlock()
+		}
+	}()
+
+	t.Cleanup(func() {
+		_ = lis.Close()
+
+		<-done
+
+		for _, conn := range conns {
+			_ = conn.Close()
+		}
+	})
+
+	return lis.Addr().String()
 }

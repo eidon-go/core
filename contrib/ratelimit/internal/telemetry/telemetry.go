@@ -22,6 +22,9 @@ const (
 	ResultAllowed = "allowed"
 	ResultLimited = "limited"
 	ResultError   = "error"
+	// ResultCanceled is a failed call whose caller's context ended: a client
+	// that went away, not a store outage.
+	ResultCanceled = "canceled"
 )
 
 // Metrics are the instruments of a limiter.

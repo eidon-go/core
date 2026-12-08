@@ -25,14 +25,24 @@ import (
 	"sync/atomic"
 
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/metric/noop"
 
 	"github.com/eidon-go/core/contrib/ratelimit"
 )
 
-// scopeName is the instrumentation scope of the middleware's metric.
+// scopeName is the instrumentation scope of the middleware's metrics.
 const scopeName = "github.com/eidon-go/core/contrib/ratelimit/middleware"
+
+// reasonKey is the attribute of ratelimit.rejected that tells an exhausted
+// limit (reasonLimited) from a fail-closed store error (reasonUnavailable).
+const (
+	reasonKey = attribute.Key("ratelimit.reason")
+
+	reasonLimited     = "limited"
+	reasonUnavailable = "unavailable"
+)
 
 var (
 	// ErrInvalidConfig is returned by New for a nil limiter or rules source.
@@ -110,21 +120,15 @@ func New(
 		return nil, err
 	}
 
-	shadowed, err := o.meterProvider.Meter(scopeName).Int64Counter("ratelimit.shadowed",
-		metric.WithDescription("Requests a shadow rate limit rule let through."),
-		metric.WithUnit("{request}"))
-	if err != nil {
-		otel.Handle(err)
-
-		shadowed, _ = noop.NewMeterProvider().Meter(scopeName).Int64Counter("ratelimit.shadowed")
-	}
+	meter := o.meterProvider.Meter(scopeName)
 
 	handler := &limiterMiddleware{
 		limiter:  limiter,
 		rules:    rules,
 		opts:     o,
 		logs:     newLogThrottle(o.logger),
-		shadowed: shadowed,
+		shadowed: requestCounter(meter, "ratelimit.shadowed", "Requests a shadow rate limit rule let through."),
+		rejected: requestCounter(meter, "ratelimit.rejected", "Requests the rate limit middleware rejected."),
 		state:    atomic.Pointer[rulesState]{},
 	}
 	handler.state.Store(&rulesState{seen: first, active: compile(first, o.name)})
@@ -138,7 +142,22 @@ type limiterMiddleware struct {
 	opts     options
 	logs     *logThrottle
 	shadowed metric.Int64Counter
+	rejected metric.Int64Counter
 	state    atomic.Pointer[rulesState]
+}
+
+// requestCounter creates a {request} counter on meter. One the meter fails to
+// create is reported to the otel error handler and replaced by a no-op one:
+// metrics never stop the middleware.
+func requestCounter(meter metric.Meter, name, description string) metric.Int64Counter {
+	counter, err := meter.Int64Counter(name, metric.WithDescription(description), metric.WithUnit("{request}"))
+	if err != nil {
+		otel.Handle(err)
+
+		counter, _ = noop.NewMeterProvider().Meter(scopeName).Int64Counter(name)
+	}
+
+	return counter
 }
 
 // rulesState is the last *Rules seen and the compiled rules in force.
@@ -306,7 +325,16 @@ func (l *limiterMiddleware) failed(ctx context.Context, rule *compiledRule, shad
 	return &Decision{Rule: rule.name, Result: none, Err: err}
 }
 
+// reject counts the rejection in ratelimit.rejected, then answers with the
+// WithOnLimited response or the default 429/503.
 func (l *limiterMiddleware) reject(w http.ResponseWriter, r *http.Request, d Decision) {
+	reason := reasonLimited
+	if d.Err != nil {
+		reason = reasonUnavailable
+	}
+
+	l.rejected.Add(r.Context(), 1, metric.WithAttributes(ruleAttr(d.Rule), reasonKey.String(reason)))
+
 	if l.opts.onLimited != nil {
 		l.opts.onLimited(w, r, d)
 

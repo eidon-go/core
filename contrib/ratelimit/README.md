@@ -232,9 +232,20 @@ Metrics (no subject in any attribute: unbounded cardinality, personal data):
 
 | Instrument | Attributes | |
 |---|---|---|
-| `ratelimit.decisions` (counter) | `ratelimit.rule`, `ratelimit.result` = `allowed` \| `limited` \| `error` | every `Allow`/`AllowN` |
+| `ratelimit.decisions` (counter) | `ratelimit.rule`, `ratelimit.result` = `allowed` \| `limited` \| `error` \| `canceled` | every `Allow`/`AllowN` |
 | `ratelimit.duration` (histogram, s) | `ratelimit.rule` | time of a store call (`Allow`, `AllowN`, `Peek`, `Reset`) |
 | `ratelimit.shadowed` (counter, middleware) | `ratelimit.rule` | requests a shadow rule let through |
+| `ratelimit.rejected` (counter, middleware) | `ratelimit.rule`, `ratelimit.reason` = `limited` \| `unavailable` | requests the middleware rejected |
+
+`ratelimit.result` (Redis limiter): `error` is a store failure — the store did not answer, or
+not within `Config.Timeout` — while the caller's context is still live: alert on it. `canceled`
+is a failed call whose caller's context ended (a client that went away, or a request whose own
+deadline passed). The memory limiter records only `allowed` and `limited`.
+
+`ratelimit.rejected` is recorded before the `WithOnLimited` response (or the default 429/503):
+`limited` when the rule's limit is exhausted, `unavailable` when a fail-closed rule could not
+check it (`Decision.Err` set). Shadow rules and fail-open store errors never reject, so they are
+not counted there.
 
 ## Middleware
 
@@ -290,7 +301,7 @@ responses); `Rules` are live. `Exempt` is live but matched by the client address
 | `WithOnLimited(func(w, r, Decision))` | 429 + `Retry-After`; 503 on a fail-closed store error | the response to a rejected request |
 | `WithRateLimitHeaders(bool)` | `false` | `RateLimit-Policy` / `RateLimit` of the IETF draft on every counted response |
 | `WithLogger(*slog.Logger)` | `slog.Default()` | store errors, ignored rules, shadowed requests; throttled per rule and kind |
-| `WithMeterProvider(metric.MeterProvider)` | otel global at `New` | `ratelimit.shadowed` |
+| `WithMeterProvider(metric.MeterProvider)` | otel global at `New` | `ratelimit.shadowed`, `ratelimit.rejected` |
 | `WithTelemetry(Telemetry)` | — | the meter provider, e.g. from the `otel` module's `Provider` |
 
 `New` returns `ErrInvalidConfig` for a nil limiter or rules source, an IPv6 prefix outside
